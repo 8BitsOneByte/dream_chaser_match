@@ -8,6 +8,9 @@ import time
 import cv2
 from .laser import LaserDetector, LaserSettings
 from .initialization import startup_plan
+from .spot import ContinuousSpotDetector, SpotSettings
+from .visual_feedback import feedback
+from .camera_model import CameraModel
 
 
 def load_config(path):
@@ -18,8 +21,11 @@ def load_config(path):
     for key in ('width', 'height', 'fps'):
         if not isinstance(cfg[key], int) or not 0 < cfg[key] <= 8192:
             raise ValueError('Invalid ' + key)
-    if cfg.get('laser_mode', 'reference_experiment') not in ('continuous_pending', 'reference_experiment'):
+    if cfg.get('laser_mode', 'reference_experiment') not in ('continuous_pending', 'continuous', 'reference_experiment'):
         raise ValueError('Unknown laser_mode')
+    if cfg.get('difficulty','all') not in ('all','easy','medium','hard'):
+        raise ValueError('Unknown difficulty')
+    SpotSettings(**cfg.get('continuous_laser',{}))
     startup_plan(cfg.get('startup', {}))
     settings = LaserSettings(**cfg['laser'])
     if not all(math.isfinite(v) for v in vars(settings).values()):
@@ -29,7 +35,7 @@ def load_config(path):
             and 0 <= settings.max_saturated_fraction <= 1
             and settings.max_center_disagreement_px > 0):
         raise ValueError('Invalid laser thresholds')
-    for key in ('reference', 'roi'):
+    for key in ('reference', 'roi', 'camera_calibration'):
         if cfg.get(key):
             cfg[key] = str((path.parent / cfg[key]).resolve())
     return cfg, settings
@@ -57,26 +63,39 @@ def main():
     p.add_argument('--frames', type=int, default=0, help='0 = continuous')
     args = p.parse_args()
     cfg, settings = load_config(args.config)
+    camera_model = CameraModel.from_config(cfg)
     if args.frames < 0:
         p.error('--frames must be >= 0')
     if args.check_config:
-        emit(state='CONFIG_VALID', mode='observe', actuators_enabled=False)
+        emit(state='CONFIG_VALID', mode='observe', actuators_enabled=False,
+             camera_model=camera_model.metadata() if camera_model else None)
         return 0
     reference = read_image(args.reference or cfg.get('reference'))
     roi = read_image(cfg.get('roi'), True)
+    if camera_model:
+        emit(state='CAMERA_MODEL_READY', **camera_model.metadata())
+        if reference is not None:reference = camera_model.prepare(reference)
+        if roi is not None:roi = camera_model.prepare(roi, mask=True)
     detector = LaserDetector(settings)
+    continuous = ContinuousSpotDetector(SpotSettings(**cfg.get('continuous_laser',{})))
     planner = None
     if cfg.get('planner'):
         from .planner import Planner
         planner = Planner()
     def process(frame):
+        if camera_model:frame = camera_model.prepare(frame)
         if reference is not None:
             result = detector.detect(frame, reference, roi)
             result['scope'] = 'reference_experiment_only'
+        elif cfg.get('laser_mode')=='continuous':
+            result=continuous.detect(frame,roi)
         else:
             result = dict(valid=False, center_px=None, reason='continuous_laser_detector_pending')
-        emit(state='OBSERVING', actuators_enabled=False, laser=result,
-             maze=planner.update(frame) if planner else None)
+        maze=planner.update(frame) if planner else None
+        board=planner.selected_board(cfg.get('difficulty','all')) if planner else None
+        emit(state='OBSERVING', actuators_enabled=False, laser=result, maze=maze,
+             feedback=feedback(result,board, coordinate_system=
+                               camera_model.coordinate_system if camera_model else 'original_camera_pixels'))
     emit(state='INITIALIZATION_PLAN', initialization=startup_plan(cfg.get('startup', {})),
          actuators_enabled=False)
     if args.image:
@@ -108,6 +127,7 @@ def main():
             ok, prefetched = cap.read()
             if not ok:
                 raise RuntimeError('camera_warmup_failed')
+            if camera_model:camera_model.prepare(prefetched)
             from .heartbeat import HeartbeatLink
             link = HeartbeatLink(cfg['heartbeat']['device'])
             link.wait_ready()

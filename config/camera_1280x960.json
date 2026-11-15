@@ -1,0 +1,84 @@
+{
+  "status": "provisional_inherited_calibration",
+  "image_size": [
+    1280,
+    960
+  ],
+  "K": [
+    [
+      1348.7351198069325,
+      0.0,
+      638.7741443132085
+    ],
+    [
+      0.0,
+      1380.8986168566653,
+      520.9778431575314
+    ],
+    [
+      0.0,
+      0.0,
+      1.0
+    ]
+  ],
+  "D": [
+    -0.1249317729053246,
+    -0.475615438128836,
+    -0.021002313544953896,
+    0.0004327368800397925,
+    0.0
+  ],
+  "distortion_model": "OpenCV pinhole k1 k2 p1 p2 k3",
+  "source": "camera_viewport_provisional.json",
+  "mapping": {
+    "status": "provisional_same_fov",
+    "source_size": [
+      1270,
+      953
+    ],
+    "scale_xy": [
+      1.0078740157480315,
+      1.0073452256033577
+    ],
+    "pixel_transform": [
+      [
+        1.0078740157480315,
+        0,
+        0
+      ],
+      [
+        0,
+        1.0073452256033577,
+        0
+      ],
+      [
+        0,
+        0,
+        1
+      ]
+    ],
+    "evidence": [
+      "Original screenshot shows 1270x953 visible camera viewport without player UI or side bars",
+      "Current UVC device enumerates native 1280x960; captured frame shape confirmed",
+      "User confirmed unchanged focus and body-fixed camera"
+    ],
+    "remaining_assumption": "Same field of view; historical DirectShow format and VLC crop/zoom were not recorded"
+  },
+  "training_rms_px_in_source_viewport": 1.4081160496779987,
+  "heldout_rms_px_in_source_viewport": 1.4141061374710704,
+  "processing": {
+    "output_size": [
+      1280,
+      960
+    ],
+    "new_K": "same as K",
+    "output_D": [
+      0,
+      0,
+      0,
+      0,
+      0
+    ],
+    "crop": null
+  }
+}

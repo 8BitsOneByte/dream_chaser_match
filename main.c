@@ -660,26 +660,50 @@ uint8_t Pi_IsHeartbeatFrame(const char *frame, uint8_t length)
     return 1;
 }
 
+/* Hold the last commanded PWM; only explicit mode re-entry clears the latch. */
+void Pi_Hold(void)
+{
+    Chassis_StopNow();
+    gimbal_started = 0;
+    gimbal_target[0] = servo_us[6];
+    gimbal_target[1] = servo_us[7];
+    servo_report_pending[6] = 0;
+    servo_report_pending[7] = 0;
+    pi_heartbeat_lost = 1;
+}
+
+void Pi_SetMode(uint8_t enabled)
+{
+    Chassis_StopNow();
+    gimbal_started = 0;
+    gimbal_target[0] = servo_us[6];
+    gimbal_target[1] = servo_us[7];
+    servo_report_pending[6] = servo_report_pending[7] = 0;
+    gimbal_auto_mode = enabled;
+    pi_mode_enter_ms = HAL_GetTick();
+    pi_heartbeat_seen = 0;
+    pi_heartbeat_lost = 0;
+    const char *reply = enabled ? "MODE,MAZE\n" : "MODE,MANUAL\n";
+    HAL_UART_Transmit(&huart3, (uint8_t *)reply, strlen(reply), 30);
+}
+
 void Pi_HeartbeatUpdate(void)
 {
-    if (!gimbal_auto_mode || pi_heartbeat_lost)
+    if (!gimbal_auto_mode || pi_heartbeat_lost) return;
+    uint32_t reference = pi_heartbeat_seen ? pi_heartbeat_last_ms : pi_mode_enter_ms;
+    if ((uint32_t)(HAL_GetTick() - reference) >= PI_HEARTBEAT_TIMEOUT_MS)
     {
-        return;
-    }
-
-    uint32_t reference = pi_heartbeat_seen ? pi_heartbeat_last_ms
-                                            : pi_mode_enter_ms;
-    if (HAL_GetTick() - reference > PI_HEARTBEAT_TIMEOUT_MS)
-    {
-        pi_heartbeat_lost = 1;
-        HAL_UART_Transmit(&huart5,
-                          (uint8_t *)"PI LINK LOST\r\n", 14, 50);
+        Pi_Hold();
+        const char *fault = "FAULT HEARTBEAT\n";
+        HAL_UART_Transmit(&huart3, (uint8_t *)fault, strlen(fault), 30);
+        HAL_UART_Transmit(&huart5, (uint8_t *)"PI LINK LOST\r\n", 14, 50);
     }
 }
 
 void Gimbal_Update(void)
 {
-    if (!gimbal_auto_mode || !gimbal_started)
+    Pi_HeartbeatUpdate();
+    if (!gimbal_auto_mode || !gimbal_started || pi_heartbeat_lost || !pi_heartbeat_seen)
     {
         return;
     }
@@ -762,6 +786,7 @@ void Gimbal_ProcessCommand(void)
             if (!discard)
             {
                 frame[index] = '\0';
+                Pi_HeartbeatUpdate();
 
                 /* Echo the complete heartbeat back on the SAME USART3. */
                 if (Pi_IsHeartbeatFrame(frame, index))
@@ -776,7 +801,7 @@ void Gimbal_ProcessCommand(void)
                     {
                         pi_heartbeat_last_ms = HAL_GetTick();
                         pi_heartbeat_seen = 1;
-                        pi_heartbeat_lost = 0;
+                        /* A heartbeat never clears a latched fault. */
 
                         /* The operator sees a heartbeat on HC-05 every second. */
                         if (gimbal_auto_mode)
@@ -792,8 +817,38 @@ void Gimbal_ProcessCommand(void)
                         }
                     }
                 }
-                /* Gimbal commands only run when maze mode is active. */
-                else if (gimbal_auto_mode)
+                else if (strcmp(frame, "VERSION") == 0)
+                {
+                    const char *reply = "VERSION,ELECTRICAL_SAFE_1\n";
+                    HAL_UART_Transmit(&huart3, (uint8_t *)reply, strlen(reply), 30);
+                }
+                else if (strcmp(frame, "STOP") == 0)
+                {
+                    Pi_Hold();
+                    HAL_UART_Transmit(&huart3, (uint8_t *)"OK STOP\n", 8, 30);
+                }
+                else if (strcmp(frame, "MODE,MAZE") == 0) { Pi_SetMode(1); }
+                else if (strcmp(frame, "MODE,MANUAL") == 0) { Pi_SetMode(0); }
+                else if (strcmp(frame, "STATUS") == 0)
+                {
+                    char reply[80];
+                    int n = snprintf(reply, sizeof(reply), "STATE,%u,%u,%u,%u,%u,%u,%u\n",
+                        gimbal_auto_mode, pi_heartbeat_lost, pi_heartbeat_seen,
+                        servo_us[6], servo_us[7], servo_enabled[6], servo_enabled[7]);
+                    HAL_UART_Transmit(&huart3, (uint8_t *)reply, n, 30);
+                }
+                else if (strcmp(frame, "LIMITS") == 0)
+                {
+                    const char *reply = "LIMITS,500,2500,500,2500,1000,3000\n";
+                    HAL_UART_Transmit(&huart3, (uint8_t *)reply, strlen(reply), 30);
+                }
+                else if (frame[0] == 'G' && (!gimbal_auto_mode || pi_heartbeat_lost || !pi_heartbeat_seen))
+                {
+                    const char *reply = "ERR NOT_READY\n";
+                    HAL_UART_Transmit(&huart3, (uint8_t *)reply, strlen(reply), 30);
+                }
+                /* Gimbal commands only run with a live, explicitly armed session. */
+                else if (gimbal_auto_mode && !pi_heartbeat_lost && pi_heartbeat_seen)
                 {
                     int p7, p8;
                     char extra;
@@ -997,6 +1052,7 @@ if (HAL_UART_Receive_IT(
 
     /* USER CODE BEGIN 3 */
 		
+		Pi_HeartbeatUpdate();
 		Gimbal_ProcessCommand();
 
 		Gimbal_Update();
@@ -1027,49 +1083,20 @@ if (HAL_UART_Receive(
 
     // M：进入迷宫自动模式
     if (bt_cmd == 'M')
-    {		Chassis_StopNow();
-        gimbal_auto_mode = 1;
-
-        // 等待树莓派发送新的目标
-        gimbal_started = 0;
-        pi_mode_enter_ms = HAL_GetTick();
-        pi_heartbeat_last_ms = 0;
-        pi_heartbeat_seen = 0;
-        pi_heartbeat_lost = 0;
-
-        HAL_UART_Transmit(
-            &huart5,
-            (uint8_t *)"MAZE ON\r\n",
-            9,
-            20
-        );
+    {
+        Pi_SetMode(1);
+        HAL_UART_Transmit(&huart5, (uint8_t *)"MAZE ON\r\n", 9, 20);
     }
-
-    // N：退出迷宫自动模式
     else if (bt_cmd == 'N')
     {
-        gimbal_auto_mode = 0;
-        gimbal_started = 0;
-        pi_heartbeat_seen = 0;
-        pi_heartbeat_lost = 0;
-        servo_report_pending[6] = 0;
-        servo_report_pending[7] = 0;
-
-        // 保留当前云台位置
-        gimbal_target[0] = servo_us[6];
-        gimbal_target[1] = servo_us[7];
-
-        HAL_UART_Transmit(
-            &huart5,
-            (uint8_t *)"MAZE OFF\r\n",
-            10,
-            20
-        );
+        Pi_SetMode(0);
+        HAL_UART_Transmit(&huart5, (uint8_t *)"MAZE OFF\r\n", 10, 20);
     }
 
     // S：立即停止四台电机
 else if (bt_cmd == 'S')
 {
+    if (gimbal_auto_mode) Pi_Hold();
     Chassis_StopNow();
 
     HAL_UART_Transmit(

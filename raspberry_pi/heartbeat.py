@@ -26,10 +26,10 @@ class HeartbeatMonitor:
         if not line.startswith('HB,'):
             return False
         fields = line.split(',')
-        if len(fields) != 4:
+        if len(fields) not in (2, 4):
             return False
         try:
-            seq, mode, fault = map(int, fields[1:])
+            seq, mode, fault = (int(fields[1]), 0, 0) if len(fields)==2 else map(int, fields[1:])
         except ValueError:
             return False
         if mode not in (0, 1) or fault not in (0, 1):
@@ -50,7 +50,7 @@ class HeartbeatMonitor:
 
 
 class HeartbeatLink:
-    def __init__(self, device='/dev/ttyAMA0', interval=1.0, progress_timeout=.6):
+    def __init__(self, device='/dev/ttyAMA0', interval=1.0, progress_timeout=2.5):
         import serial
         self.interval = interval
         self.progress_timeout = progress_timeout
@@ -88,7 +88,7 @@ class HeartbeatLink:
                     raise TimeoutError('Main loop stopped making progress')
                 if now >= next_send:
                     seq = (seq+1) & 0xffffffff
-                    packet = f'H,{seq}\n'.encode('ascii')
+                    packet = f'HB,{seq}\n'.encode('ascii')
                     self.monitor.sent(seq, now)
                     if self.serial.write(packet) != len(packet):
                         raise OSError('Short heartbeat write')

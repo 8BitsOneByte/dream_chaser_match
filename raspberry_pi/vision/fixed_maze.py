@@ -8,9 +8,62 @@ from .detect_difficulty import (detect, classify_board, order_corners, rectify,
                                marker_masks, marker, PRESETS)
 
 
+
+def red_endpoint_mask(board, mask):
+    """Exclude bright laser blooms without changing road or wall pixels.
+
+    Red ink may contain a white E. Preserve a compact square with strong red
+    ink even when it has white lettering; a weak red halo around a bright
+    compact core is not an endpoint. Ambiguous damaged markers may be rejected.
+    """
+    result=mask.copy()
+    contours,_=cv2.findContours(mask,cv2.RETR_EXTERNAL,cv2.CHAIN_APPROX_SIMPLE)
+    low=board.min(axis=2);high=board.max(axis=2)
+    b,g,r=cv2.split(board.astype(np.int16))
+    dominance=r-np.maximum(b,g)
+    gray=cv2.cvtColor(board,cv2.COLOR_BGR2GRAY)
+    threshold,_=cv2.threshold(gray,0,255,cv2.THRESH_BINARY|cv2.THRESH_OTSU)
+    saturation=cv2.cvtColor(board,cv2.COLOR_BGR2HSV)[:,:,1]
+    corridor=_candidate_corridors((gray>max(90,threshold))&(saturation<110))
+    road=corridor[0] if corridor is not None else None
+    for contour in contours:
+        area=cv2.contourArea(contour)
+        if area<12:continue
+        _,(rw,rh),_=cv2.minAreaRect(contour)
+        hull=cv2.convexHull(contour)
+        polygon=cv2.approxPolyDP(hull,.035*cv2.arcLength(hull,True),True)
+        # The printed endpoint is a square after board rectification. Allow
+        # blur/skew errors, but not circular bloom or a long red region.
+        square_geometry=(len(polygon) in (4,5) and area/max(1,rw*rh)>=.68
+                         and max(rw,rh)/max(1,min(rw,rh))<=1.6
+                         and area<=board.shape[0]*board.shape[1]*.08)
+        plausible_size=road is None or .8<=np.sqrt(area)/road<=2.3
+        if not square_geometry or not plausible_size:
+            cv2.drawContours(result,[contour],-1,0,-1);continue
+        x,y,w,h=cv2.boundingRect(contour)
+        local=np.zeros((h,w),np.uint8)
+        shifted=contour-np.array([[[x,y]]],np.int32)
+        cv2.drawContours(local,[shifted],-1,255,-1)
+        core=((low[y:y+h,x:x+w]>=200)&(high[y:y+h,x:x+w]>=240)&(local>0)).astype(np.uint8)
+        count,_,stats,_=cv2.connectedComponentsWithStats(core)
+        compact_core=False
+        for _,_,cw,ch,ca in stats[1:]:
+            if 3<=ca<=area*.35 and max(cw,ch)/max(1,min(cw,ch))<=2.2 and ca/(cw*ch)>=.4:
+                compact_core=True;break
+        if not compact_core:continue
+        colored=(local>0)&(mask[y:y+h,x:x+w]>0)
+        red_strength=float(np.median(dominance[y:y+h,x:x+w][colored]))
+        square_ink=(len(polygon)==4 and area/max(1,rw*rh)>=.78
+                    and max(rw,rh)/max(1,min(rw,rh))<=1.55 and red_strength>=35)
+        if not square_ink:
+            cv2.drawContours(result,[contour],-1,0,-1)
+    return result
+
+
 def marker_masks_fixed(board):
     """Keep sound colour masks; recover only an endpoint absent at strict gates."""
     hsv,blue,red=marker_masks(board)
+    red=red_endpoint_mask(board,red)
     b,g,r=cv2.split(board.astype(np.int16))
     masks=[]
     for name,strict in (('blue',blue),('red',red)):
@@ -27,6 +80,7 @@ def marker_masks_fixed(board):
                 relaxed[r-np.maximum(g,b)<7]=0
             relaxed=cv2.morphologyEx(relaxed,cv2.MORPH_CLOSE,np.ones((3,3),np.uint8))
             relaxed[:12]=relaxed[-12:]=0;relaxed[:,:12]=relaxed[:,-12:]=0
+            if name=='red':relaxed=red_endpoint_mask(board,relaxed)
             fallback=relaxed
             if marker(relaxed) is not None:break
         masks.append(fallback)

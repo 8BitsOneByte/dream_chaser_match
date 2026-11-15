@@ -1,0 +1,61 @@
+{
+  "status": "provisional",
+  "coordinate_system": "cropped VLC camera viewport, not native camera capture",
+  "source_video": "D:\\videos\\2026-11-05 21-25-20.mp4",
+  "recording_resolution": [
+    1920,
+    1080
+  ],
+  "crop_xywh": [
+    327,
+    43,
+    1270,
+    953
+  ],
+  "image_size": [
+    1270,
+    953
+  ],
+  "pattern_inner_corners": [
+    9,
+    6
+  ],
+  "cell_size_mm": [
+    20.2,
+    20.0
+  ],
+  "distortion_model": "OpenCV pinhole k1 k2 p1 p2 k3; k3 fixed zero",
+  "K": [
+    [
+      1338.198126683441,
+      0.0,
+      633.7837213107615
+    ],
+    [
+      0.0,
+      1370.8295644420855,
+      517.1790463845078
+    ],
+    [
+      0.0,
+      0.0,
+      1.0
+    ]
+  ],
+  "dist": [
+    [
+      -0.1249317729053246,
+      -0.475615438128836,
+      -0.021002313544953896,
+      0.0004327368800397925,
+      0.0
+    ]
+  ],
+  "training_rms_px": 1.4081160496779987,
+  "three_fold_heldout_posefit_rms_px": 1.4141061374710704,
+  "notes": [
+    "Heldout board pose fitted for each view; this does not verify metric accuracy or robot localization.",
+    "Do not apply this matrix directly to a native 1920x1080 camera image.",
+    "No camera or robot default configuration changed."
+  ]
+}

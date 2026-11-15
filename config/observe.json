@@ -6,7 +6,7 @@
   "fps": 30,
   "reference": null,
   "roi": null,
-  "planner": false,
+  "planner": true,
   "laser": {
     "threshold": 25,
     "min_area": 3,
@@ -15,15 +15,28 @@
     "max_saturated_fraction": 0.35,
     "max_center_disagreement_px": 2.0
   },
-  "laser_mode": "continuous_pending",
+  "laser_mode": "continuous",
   "startup": {
-    "calibrated": false,
-    "horizontal_front_us": null,
-    "vertical_front_us": null,
-    "settle_seconds": null
+    "calibrated": true,
+    "horizontal_front_us": 1750,
+    "vertical_front_us": 2000,
+    "settle_seconds": 1.0
   },
   "heartbeat": {
     "enabled": true,
     "device": "/dev/ttyAMA0"
-  }
+  },
+  "difficulty": "easy",
+  "continuous_laser": {
+    "contrast": 25,
+    "min_area": 20,
+    "max_area": 2500,
+    "background_kernel": 65,
+    "max_saturation": 0.35,
+    "max_center_disagreement": 2.0,
+    "stable_frames": 3,
+    "max_jump_px": 40,
+    "max_gap_seconds": 0.5
+  },
+  "camera_calibration": "camera_1280x960.json"
 }
