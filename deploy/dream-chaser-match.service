@@ -1,0 +1,26 @@
+[Unit]
+Description=Dream Chaser headless observation (NO actuator output)
+After=local-fs.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=alisa
+SupplementaryGroups=video dialout
+WorkingDirectory=/home/alisa/dream_chaser_match
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/usr/bin/python3 -m raspberry_pi.main --config /home/alisa/dream_chaser_match/config/observe.json
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

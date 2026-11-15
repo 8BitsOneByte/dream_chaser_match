@@ -1,0 +1,29 @@
+{
+  "mode": "observe",
+  "camera": "/dev/v4l/by-id/usb-lihappe8_Corp._USB_2.0_Camera-video-index0",
+  "width": 1280,
+  "height": 960,
+  "fps": 30,
+  "reference": null,
+  "roi": null,
+  "planner": false,
+  "laser": {
+    "threshold": 25,
+    "min_area": 3,
+    "max_area": 2500,
+    "max_changed_fraction": 0.08,
+    "max_saturated_fraction": 0.35,
+    "max_center_disagreement_px": 2.0
+  },
+  "laser_mode": "continuous_pending",
+  "startup": {
+    "calibrated": false,
+    "horizontal_front_us": null,
+    "vertical_front_us": null,
+    "settle_seconds": null
+  },
+  "heartbeat": {
+    "enabled": true,
+    "device": "/dev/ttyAMA0"
+  }
+}
