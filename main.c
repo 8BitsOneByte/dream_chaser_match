@@ -157,43 +157,71 @@ uint32_t gimbal_last_update = 0;
 #define MOTOR_PWM_MAX 800
 #define DRIVE_TEST_SPEED 60
 
-/*
- * Encoder/PI control configuration.
- * CPR means the quadrature counts for ONE FULL OUTPUT-WHEEL revolution,
- * NOT the pulses for one revolution of the motor before its gearbox.
- * A value of zero deliberately prevents PI from being enabled.
- * Measure all four CPRs before changing these values.
- */
-#define ENCODER_SAMPLE_MS     50U
-#define DRIVE_TARGET_RPM     100
-#define PI_PWM_FEEDFORWARD   60
-#define PI_PWM_SAFE_MAX      75
-#define PI_NO_PULSE_LIMIT     8U
-#define ENCODER_CPR_A         0U
-#define ENCODER_CPR_B         0U
-#define ENCODER_CPR_C         0U
-#define ENCODER_CPR_D         0U
 
-/* A=front left, B=rear left, C=rear right, D=front right. */
+/* ===== Encoder / PI Control Configuration ===== */
+
+#define ENCODER_SAMPLE_MS       50U
+
+#define DRIVE_TARGET_RPM        100.0f
+
+#define PI_PWM_SAFE_MAX         75.0f
+
+#define PI_KP                   0.30f
+#define PI_KI                   0.60f
+
+#define PI_INTEGRAL_LIMIT       20.0f
+#define PI_RPM_FILTER_ALPHA     0.40f
+#define PI_RPM_DEADBAND         1.0f
+
+#define PI_NO_PULSE_LIMIT       8U
+
+/* Feedforward PWM at 100 RPM */
+const float motor_ff_pwm_100rpm[4] = {
+    60.0f, 60.0f, 60.0f, 60.0f
+};
+
+/* Encoder CPR */
+#define ENCODER_CPR_A           1320U
+#define ENCODER_CPR_B           1320U
+#define ENCODER_CPR_C           1320U
+#define ENCODER_CPR_D           1320U
+
 TIM_HandleTypeDef *motor_encoder_timer[4] = {
     &htim1, &htim2, &htim3, &htim4
 };
 
 const uint16_t motor_encoder_cpr[4] = {
-    ENCODER_CPR_A, ENCODER_CPR_B,
-    ENCODER_CPR_C, ENCODER_CPR_D
+    ENCODER_CPR_A,
+    ENCODER_CPR_B,
+    ENCODER_CPR_C,
+    ENCODER_CPR_D
 };
 
+/* Encoder feedback */
 uint16_t encoder_previous_count[4] = {0};
 int16_t encoder_delta[4] = {0};
 int32_t encoder_total[4] = {0};
+
 uint16_t encoder_rpm[4] = {0};
+float encoder_rpm_filtered[4] = {0};
+
 uint8_t encoder_seen[4] = {0};
 uint8_t encoder_no_pulse_samples[4] = {0};
-int32_t motor_pi_integral[4] = {0};
+
+/* PI controller */
+float motor_pi_integral[4] = {0};
+
+uint16_t motor_target_rpm[4] = {0};
+uint16_t motor_pi_pwm[4] = {0};
+
+int8_t motor_last_direction[4] = {0};
+
 uint32_t encoder_update_ms = 0;
-uint8_t motor_pi_enabled = 0;  /* Default: tested open-loop control. */
+
+uint8_t motor_pi_enabled = 0;
 uint8_t motor_encoder_fault = 0;
+
+ 
 
 // 四台电机的PWM通道：A、B、C、D
 const uint32_t motor_pwm_channel[4] = {
@@ -253,6 +281,10 @@ static void MX_UART5_Init(void);
 static void MX_TIM9_Init(void);
 static void MX_TIM12_Init(void);
 /* USER CODE BEGIN PFP */
+
+void Chassis_StopNow(void);
+void Chassis_Update(void);
+void Encoder_Update(void);
 
 /* USER CODE END PFP */
 
@@ -383,74 +415,50 @@ wheel[3] = forward - left - turn;
     }
 }
 
+
+/*
+ * Slew motor_current toward motor_target.
+ * This limits command steps; PI speed regulation runs separately in
+ * Encoder_Update(). Update interval and step are conservative starting values.
+ */
+#define MOTOR_UPDATE_INTERVAL_MS 10U
+#define MOTOR_RAMP_STEP 5
+
 void Chassis_Update(void)
 {
     uint32_t now = HAL_GetTick();
 
-    // 每20ms更新一次
-    if (now - motor_update_ms < 20)
+    if ((uint32_t)(now - motor_update_ms) < MOTOR_UPDATE_INTERVAL_MS)
     {
         return;
     }
-
     motor_update_ms = now;
 
     for (int i = 0; i < 4; i++)
     {
-        int16_t current = motor_current[i];
-        int16_t target = motor_target[i];
-
-        // 加速
-        if (current < target)
+        if (motor_current[i] < motor_target[i])
         {
-            current += 10;
-
-            if (current > target)
-            {
-                current = target;
-            }
+            int16_t difference = motor_target[i] - motor_current[i];
+            motor_current[i] += (difference > MOTOR_RAMP_STEP)
+                              ? MOTOR_RAMP_STEP : difference;
+        }
+        else if (motor_current[i] > motor_target[i])
+        {
+            int16_t difference = motor_current[i] - motor_target[i];
+            motor_current[i] -= (difference > MOTOR_RAMP_STEP)
+                              ? MOTOR_RAMP_STEP : difference;
         }
 
-        // 减速
-        else if (current > target)
+        /* In open-loop mode, apply the ramped command directly.
+           In PI mode, Encoder_Update() owns the motor output. */
+        if (!motor_pi_enabled)
         {
-            current -= 10;
-
-            if (current < target)
-            {
-                current = target;
-            }
-        }
-
-        motor_current[i] = current;
-
-        /* In PI mode Encoder_Update() owns non-zero PWM commands. */
-        if (!motor_pi_enabled || current == 0)
-        {
-            Motor_SetPower(i, current);
+            Motor_SetPower((uint8_t)i, motor_current[i]);
         }
     }
 }
 
-void Chassis_StopNow(void)
-{
-    for (int i = 0; i < 4; i++)
-    {
-        motor_target[i] = 0;
-        motor_current[i] = 0;
-        motor_pi_integral[i] = 0;
-        encoder_no_pulse_samples[i] = 0;
 
-        Motor_SetPower(i, 0);
-    }
-
-    chassis_running = 0;
-}
-
-/*
- * Read each encoder every 50 ms. 16-bit subtraction is wrap-safe as long
- * as each wheel generates fewer than 32768 counts per sampling interval.
- */
 void Encoder_Update(void)
 {
     uint32_t now = HAL_GetTick();
@@ -463,68 +471,116 @@ void Encoder_Update(void)
 
     encoder_update_ms = now;
 
+    float dt = (float)elapsed / 1000.0f;
+
+    uint32_t magnitude[4] = {0};
+
+    /* 1. Read four encoders and calculate RPM */
     for (int i = 0; i < 4; i++)
     {
-        uint16_t count = (uint16_t)__HAL_TIM_GET_COUNTER(motor_encoder_timer[i]);
-        int16_t delta = (int16_t)(uint16_t)(count - encoder_previous_count[i]);
-        uint32_t magnitude = (delta < 0) ? (uint32_t)(-(int32_t)delta)
-                                         : (uint32_t)delta;
+        uint16_t count =
+            (uint16_t)__HAL_TIM_GET_COUNTER(
+                motor_encoder_timer[i]);
+
+        int16_t delta =
+            (int16_t)(uint16_t)(
+                count - encoder_previous_count[i]);
 
         encoder_previous_count[i] = count;
         encoder_delta[i] = delta;
         encoder_total[i] += delta;
-        if (magnitude != 0U)
+
+        magnitude[i] = (delta < 0)
+            ? (uint32_t)(-(int32_t)delta)
+            : (uint32_t)delta;
+
+        if (magnitude[i] > 0)
         {
             encoder_seen[i] = 1;
         }
 
-        if (motor_encoder_cpr[i] != 0U)
-        {
-            /* rpm = counts * 60000 / (counts_per_rev * milliseconds) */
-            uint32_t denominator = (uint32_t)motor_encoder_cpr[i] * elapsed;
-            uint32_t rpm = (magnitude * 60000U) / denominator;
-            encoder_rpm[i] = (rpm > 65535U) ? 65535U : (uint16_t)rpm;
-        }
-        else
+        if (motor_encoder_cpr[i] == 0)
         {
             encoder_rpm[i] = 0;
+            encoder_rpm_filtered[i] = 0;
+            continue;
         }
+
+        float raw_rpm =
+            ((float)magnitude[i] * 60.0f) /
+            ((float)motor_encoder_cpr[i] * dt);
+
+        /* First-order low-pass filter */
+        encoder_rpm_filtered[i] +=
+            PI_RPM_FILTER_ALPHA *
+            (raw_rpm - encoder_rpm_filtered[i]);
+
+        encoder_rpm[i] =
+            (uint16_t)(encoder_rpm_filtered[i] + 0.5f);
     }
 
+    /* 2. Open-loop mode: only measure encoder speed */
     if (!motor_pi_enabled)
     {
         return;
     }
 
+    /* 3. Four independent PI controllers */
     for (int i = 0; i < 4; i++)
     {
         int32_t requested = motor_current[i];
-        int32_t direction = (requested >= 0) ? 1 : -1;
-        int32_t target_rpm;
-        int32_t error;
-        int32_t feedforward;
-        int32_t power;
 
         if (requested == 0 || !chassis_running)
         {
             motor_pi_integral[i] = 0;
+            motor_target_rpm[i] = 0;
+            motor_pi_pwm[i] = 0;
+
             encoder_no_pulse_samples[i] = 0;
+            motor_last_direction[i] = 0;
+
             Motor_SetPower((uint8_t)i, 0);
             continue;
         }
+
+        int32_t direction =
+            (requested > 0) ? 1 : -1;
 
         if (requested < 0)
         {
             requested = -requested;
         }
 
-        target_rpm = requested * DRIVE_TARGET_RPM / DRIVE_TEST_SPEED;
-        error = target_rpm - (int32_t)encoder_rpm[i];
-
-        /* A missing/disconnected encoder must not make PI run at full power. */
-        if (target_rpm >= 40 && encoder_delta[i] == 0)
+        /* Reset integral when direction changes */
+        if (motor_last_direction[i] != 0 &&
+            motor_last_direction[i] != direction)
         {
-            if (encoder_no_pulse_samples[i] < 255U)
+            motor_pi_integral[i] = 0;
+        }
+
+        motor_last_direction[i] = (int8_t)direction;
+
+        /* Calculate target RPM */
+        float target_rpm =
+            (float)requested *
+            DRIVE_TARGET_RPM /
+            (float)DRIVE_TEST_SPEED;
+
+        motor_target_rpm[i] =
+            (uint16_t)(target_rpm + 0.5f);
+
+        if (target_rpm < 5.0f)
+        {
+            motor_pi_integral[i] = 0;
+            motor_pi_pwm[i] = 0;
+            Motor_SetPower((uint8_t)i, 0);
+            continue;
+        }
+
+        /* 4. Encoder failure protection */
+        if (target_rpm >= 40.0f && magnitude[i] == 0)
+        {
+            if (encoder_no_pulse_samples[i] < 255)
             {
                 encoder_no_pulse_samples[i]++;
             }
@@ -534,7 +590,8 @@ void Encoder_Update(void)
             encoder_no_pulse_samples[i] = 0;
         }
 
-        if (encoder_no_pulse_samples[i] >= PI_NO_PULSE_LIMIT)
+        if (encoder_no_pulse_samples[i] >=
+            PI_NO_PULSE_LIMIT)
         {
             Chassis_StopNow();
             motor_pi_enabled = 0;
@@ -542,31 +599,93 @@ void Encoder_Update(void)
             return;
         }
 
-        /* Integer PI: P=error/4, I=sum(error)/40, with integral limiting. */
-        motor_pi_integral[i] += error;
-        if (motor_pi_integral[i] > 3000)
+        /* 5. Calculate PI error */
+        float error =
+            target_rpm - encoder_rpm_filtered[i];
+
+        if (error > -PI_RPM_DEADBAND &&
+            error < PI_RPM_DEADBAND)
         {
-            motor_pi_integral[i] = 3000;
-        }
-        else if (motor_pi_integral[i] < -3000)
-        {
-            motor_pi_integral[i] = -3000;
+            error = 0.0f;
         }
 
-        feedforward = requested * PI_PWM_FEEDFORWARD / DRIVE_TEST_SPEED;
-        power = feedforward + error / 4 + motor_pi_integral[i] / 40;
+        /* 6. Feedforward */
+        float feedforward =
+            motor_ff_pwm_100rpm[i] *
+            target_rpm / DRIVE_TARGET_RPM;
 
-        if (power > PI_PWM_SAFE_MAX)
+        /* 7. Candidate integral */
+        float candidate_integral =
+            motor_pi_integral[i] +
+            PI_KI * error * dt;
+
+        if (candidate_integral > PI_INTEGRAL_LIMIT)
         {
-            power = PI_PWM_SAFE_MAX;
+            candidate_integral = PI_INTEGRAL_LIMIT;
         }
-        else if (power < 0)
+        else if (candidate_integral < -PI_INTEGRAL_LIMIT)
         {
-            power = 0;
+            candidate_integral = -PI_INTEGRAL_LIMIT;
         }
 
-        Motor_SetPower((uint8_t)i, (int16_t)(direction * power));
+        /* 8. Anti-windup */
+        float candidate_output =
+            feedforward +
+            PI_KP * error +
+            candidate_integral;
+
+        if (!((candidate_output > PI_PWM_SAFE_MAX &&
+               error > 0.0f) ||
+              (candidate_output < 0.0f &&
+               error < 0.0f)))
+        {
+            motor_pi_integral[i] = candidate_integral;
+        }
+
+        /* 9. Final output */
+        float output =
+            feedforward +
+            PI_KP * error +
+            motor_pi_integral[i];
+
+        if (output > PI_PWM_SAFE_MAX)
+        {
+            output = PI_PWM_SAFE_MAX;
+        }
+        else if (output < 0.0f)
+        {
+            output = 0.0f;
+        }
+
+        uint16_t pwm =
+            (uint16_t)(output + 0.5f);
+
+        motor_pi_pwm[i] = pwm;
+
+        /* Preserve MP6508 direction handling */
+        Motor_SetPower(
+            (uint8_t)i,
+            (int16_t)(direction * pwm));
     }
+}
+
+
+void Chassis_StopNow(void)
+{
+    for (int i = 0; i < 4; i++)
+    {
+        motor_target[i] = 0;
+        motor_current[i] = 0;
+        motor_pi_integral[i] = 0.0f;
+        motor_target_rpm[i] = 0;
+        motor_pi_pwm[i] = 0;
+        encoder_no_pulse_samples[i] = 0;
+        motor_last_direction[i] = 0;
+
+        Motor_SetPower((uint8_t)i, 0);
+    }
+
+    chassis_running = 0;
 }
 
 /* Report the commanded PWM after the final commanded change has settled.
@@ -1111,14 +1230,28 @@ else if (bt_cmd == 'S')
 // This also works with ENCODER_CPR_x = 0 (before calibration).
 else if (bt_cmd == 'V')
 {
-    char response[120];
+    char response[220];
     int length = snprintf(
         response, sizeof(response),
-        "D:%d,%d,%d,%d T:%ld,%ld,%ld,%ld PI:%u\r\n",
+        "D:%d,%d,%d,%d T:%ld,%ld,%ld,%ld "
+        "RPM:%u,%u,%u,%u PWM:%u,%u,%u,%u "
+        "TG:%u,%u,%u,%u PI:%u\r\n",
         (int)encoder_delta[0], (int)encoder_delta[1],
         (int)encoder_delta[2], (int)encoder_delta[3],
         (long)encoder_total[0], (long)encoder_total[1],
         (long)encoder_total[2], (long)encoder_total[3],
+        (unsigned int)encoder_rpm[0],
+        (unsigned int)encoder_rpm[1],
+        (unsigned int)encoder_rpm[2],
+        (unsigned int)encoder_rpm[3],
+        (unsigned int)motor_pi_pwm[0],
+        (unsigned int)motor_pi_pwm[1],
+        (unsigned int)motor_pi_pwm[2],
+        (unsigned int)motor_pi_pwm[3],
+        (unsigned int)motor_target_rpm[0],
+        (unsigned int)motor_target_rpm[1],
+        (unsigned int)motor_target_rpm[2],
+        (unsigned int)motor_target_rpm[3],
         (unsigned int)motor_pi_enabled);
 
     if (length > 0)
@@ -1193,9 +1326,14 @@ else if (bt_cmd == 'P')
         motor_pi_enabled = 1;
         for (int i = 0; i < 4; i++)
         {
-            motor_pi_integral[i] = 0;
+            motor_pi_integral[i] = 0.0f;
+            motor_target_rpm[i] = 0;
+            motor_pi_pwm[i] = 0;
+            encoder_rpm_filtered[i] = 0.0f;
             encoder_no_pulse_samples[i] = 0;
+            motor_last_direction[i] = 0;
         }
+        encoder_update_ms = HAL_GetTick();
         HAL_UART_Transmit(
             &huart5, (uint8_t *)"PI ON\r\n", 7, 100);
     }
