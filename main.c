@@ -23,7 +23,9 @@
 /* USER CODE BEGIN Includes */
 #include "app_serial.h"
 #include "chassis.h"
+#include "trajectory.h"
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 /* USER CODE END Includes */
 
@@ -119,8 +121,11 @@ uint8_t pi_rx_byte = 0;
 
 volatile uint8_t pi_rx_buffer[PI_RX_SIZE];
 
-volatile uint8_t pi_rx_head = 0;
-volatile uint8_t pi_rx_tail = 0;
+/* Monotonic counters distinguish bytes on either side of an urgent STOP. */
+static volatile uint32_t pi_rx_head, pi_rx_tail;
+static volatile uint32_t pi_stop_count, pi_stop_end, pi_stop_bt_end;
+static uint32_t pi_stops_held, pi_stops_replied, pi_stale_until;
+static uint8_t pi_cancel_old_motion, pi_stop_match;
 static volatile uint8_t pi_rx_corrupt;
 
 #define PI_HEARTBEAT_TIMEOUT_MS 3000U
@@ -141,6 +146,17 @@ uint8_t pi_heartbeat_lost = 0;
 
 // 云台目标脉宽
 uint16_t gimbal_target[2] = {1500, 1500};
+/* Both axes use the same fraction step/steps of a segment in pulse space. */
+#define GIMBAL_MAX_STEP_US 10U
+#define GIMBAL_TICK_MS 20U
+static uint16_t gimbal_origin[2], gimbal_step, gimbal_steps;
+static Trajectory trajectory;
+static uint8_t gimbal_latch_mask;
+typedef struct {
+    uint16_t pulse[2];
+    uint8_t enabled;
+} GimbalOutput;
+static GimbalOutput gimbal_preload = {{1500,1500}, 0}, gimbal_previous = {{1500,1500}, 0};
 
 // 是否已经收到第一条有效云台命令
 uint8_t gimbal_started = 0;
@@ -179,7 +195,8 @@ static uint16_t bt_tx_head;
 static volatile uint16_t bt_tx_tail, bt_tx_active;
 static uint8_t bt_tx_overflow;
 static uint32_t bt_tx_dropped;
-static volatile uint8_t bt_rx_head, bt_rx_tail, bt_rx_overflow;
+static volatile uint32_t bt_rx_head, bt_rx_tail;
+static volatile uint8_t bt_rx_overflow;
 
 static uint16_t Bt_Free(void)
 {
@@ -218,8 +235,80 @@ static void Bt_Send(const uint8_t *data, uint16_t length)
     (void)AppSerial_Send(&huart5, data, length);
 }
 
+/* The main loop owns all replies. An interrupt only marks the active whole
+ * line complete; its storage stays immutable until the foreground retires it. */
+#define PI_TX_SLOTS 8U
+typedef struct {
+    char data[40];
+    uint8_t length;
+    uint8_t heartbeat;
+    uint32_t generation;
+} PiTxLine;
+static PiTxLine pi_tx[PI_TX_SLOTS];
+static uint8_t pi_tx_head, pi_tx_tail;
+static volatile uint8_t pi_tx_active, pi_tx_done;
+static volatile uint32_t pi_tx_done_ms;
+static uint32_t pi_session;
+static uint8_t pi_fault_rx, pi_fault_tx, pi_fault_heartbeat;
+
+static uint8_t Pi_TxFree(void)
+{
+    return (uint8_t)((pi_tx_tail + PI_TX_SLOTS - 1U - pi_tx_head) % PI_TX_SLOTS);
+}
+
+static uint8_t Pi_Queue(const char *line, uint8_t heartbeat)
+{
+    size_t length = strlen(line);
+    if (!Pi_TxFree() || !length || length >= sizeof(pi_tx[0].data)) return 0;
+    PiTxLine *slot = &pi_tx[pi_tx_head];
+    memcpy(slot->data, line, length + 1U);
+    slot->length = (uint8_t)length;
+    slot->heartbeat = heartbeat;
+    slot->generation = pi_session;
+    pi_tx_head = (uint8_t)((pi_tx_head + 1U) % PI_TX_SLOTS);
+    return 1;
+}
+
+static void Pi_RetireTransmission(void)
+{
+    if (pi_tx_done) {
+        PiTxLine *sent = &pi_tx[pi_tx_tail];
+        uint32_t reference = pi_heartbeat_seen ? pi_heartbeat_last_ms : pi_mode_enter_ms;
+        if (sent->heartbeat && sent->generation == pi_session &&
+            (!gimbal_auto_mode || (!pi_heartbeat_lost &&
+             pi_tx_done_ms - reference < PI_HEARTBEAT_TIMEOUT_MS))) {
+            pi_heartbeat_last_ms = pi_tx_done_ms;
+            pi_heartbeat_seen = 1;
+            if (gimbal_auto_mode && Bt_Free() >= 144U) {
+                char notice[48];
+                int n = snprintf(notice, sizeof(notice), "PI OK %.*s\r\n",
+                                 sent->length - 1, sent->data);
+                Bt_Send((uint8_t *)notice, (uint16_t)n);
+            }
+        }
+        pi_tx_tail = (uint8_t)((pi_tx_tail + 1U) % PI_TX_SLOTS);
+        pi_tx_done = pi_tx_active = 0;
+    }
+}
+
+static void Pi_TxTask(void)
+{
+    Pi_RetireTransmission();
+    if (pi_stops_replied != pi_stops_held && Pi_Queue("OK STOP\n", 0)) ++pi_stops_replied;
+    if (pi_fault_rx && Pi_Queue("FAULT PI RX\n", 0)) pi_fault_rx = 0;
+    if (pi_fault_tx && Pi_Queue("FAULT PI TX\n", 0)) pi_fault_tx = 0;
+    if (pi_fault_heartbeat && Pi_Queue("FAULT HEARTBEAT\n", 0)) pi_fault_heartbeat = 0;
+    if (!pi_tx_active && pi_tx_tail != pi_tx_head) {
+        PiTxLine *next = &pi_tx[pi_tx_tail];
+        pi_tx_active = 1;
+        if (HAL_UART_Transmit_IT(&huart3, (uint8_t *)next->data, next->length) != HAL_OK)
+            pi_tx_active = 0;  /* Retry the same immutable line on the next pass. */
+    }
+}
+
 void AppSerial_Task(void)
 {
+    Pi_TxTask();
     if (bt_tx_active) return;
     uint16_t tail = bt_tx_tail;
     if (tail == bt_tx_head && bt_tx_overflow) {
@@ -299,12 +388,13 @@ static void StartCheck_Update(void)
     /* At 9600 baud, 96 bytes add 100 ms. Start with a drained link, and
      * downgrade positional results if congestion prevents prompt delivery. */
     if (!start_wait_sent) {
-        if (Bt_Free() < BT_TX_CAPACITY - 96U || !StartCheck_Report("WAIT")) return;
+        if ((!start_check_result && !Pi_TxFree()) || Bt_Free() < BT_TX_CAPACITY - 96U ||
+            !StartCheck_Report("WAIT")) return;
         start_wait_sent = 1;
         if (!start_check_result) {
             char request[24];
-            int len = snprintf(request, sizeof(request), "CHECK_START,%s\n", start_check_tag);
-            if (HAL_UART_Transmit(&huart3, (uint8_t *)request, (uint16_t)len, 20) != HAL_OK)
+            snprintf(request, sizeof(request), "CHECK_START,%s\n", start_check_tag);
+            if (!Pi_Queue(request, 0))
                 start_check_result = "TIMEOUT";
         }
     }
@@ -314,6 +404,56 @@ static void StartCheck_Update(void)
                                                || !strcmp(start_check_result, "EDGE")))
             start_check_result = "STALE";
         if (StartCheck_Report(start_check_result)) start_check_pending = 0;
+    }
+}
+
+/* TIM12 only drives servos 7 and 8. OC1PE/OC2PE are set by HAL PWM
+ * configuration. Temporarily inhibit UEV so an overflow between the CCR
+ * stores leaves the previous complete pair active. The counter keeps
+ * running. A subsequent natural UEV transfers both preloads together. */
+static uint8_t Gimbal_PendingAxes(void)
+{
+    return __HAL_TIM_GET_FLAG(&htim12, TIM_FLAG_UPDATE) ? 0U : gimbal_latch_mask;
+}
+
+static GimbalOutput Gimbal_Commanded(void)
+{
+    GimbalOutput pair = {{servo_us[6], servo_us[7]}, (uint8_t)(servo_enabled[6] | (servo_enabled[7] << 1))};
+    return pair;
+}
+
+static uint8_t Gimbal_TryWritePair(GimbalOutput pair, uint8_t changed_axes, uint8_t automatic)
+{
+    /* Order an IRQ-observed stop/fault and a PWM commit, including neutral
+     * on first enable. IRQs never manipulate timer or interpolation state. */
+    uint32_t primask = __get_PRIMASK();
+    __disable_irq();
+    if (automatic && (pi_stop_count != pi_stops_held || pi_rx_corrupt || bt_rx_overflow)) {
+        __set_PRIMASK(primask);
+        return 0;
+    }
+    if (changed_axes) {
+        uint32_t previous_udis = htim12.Instance->CR1 & TIM_CR1_UDIS;
+        SET_BIT(htim12.Instance->CR1, TIM_CR1_UDIS);
+        uint8_t pending = Gimbal_PendingAxes();
+        if (!pending) gimbal_previous = gimbal_preload;
+        __HAL_TIM_CLEAR_FLAG(&htim12, (uint32_t)TIM_FLAG_UPDATE);
+        __HAL_TIM_SET_COMPARE(&htim12, TIM_CHANNEL_1, (pair.enabled & 1U) ? pair.pulse[0] : 0U);
+        __HAL_TIM_SET_COMPARE(&htim12, TIM_CHANNEL_2, (pair.enabled & 2U) ? pair.pulse[1] : 0U);
+        gimbal_preload = pair;
+        gimbal_latch_mask = pending | changed_axes;
+        if (!previous_udis) CLEAR_BIT(htim12.Instance->CR1, TIM_CR1_UDIS);
+    }
+    __set_PRIMASK(primask);
+    return 1;
+}
+
+static void Servo_WriteManual(uint8_t id)
+{
+    if (id >= 6) {
+        Gimbal_TryWritePair(Gimbal_Commanded(), (uint8_t)(1U << (id - 6)), 0);
+    } else {
+        __HAL_TIM_SET_COMPARE(servo_timer[id], servo_channel[id], servo_enabled[id] ? servo_us[id] : 0U);
     }
 }
 
@@ -341,7 +481,8 @@ void Servo_ReportUpdate(void)
     {
         if (!servo_report_pending[id]) continue;
         if (id >= 6 && gimbal_auto_mode && gimbal_started &&
-            servo_us[id] != gimbal_target[id - 6]) continue;
+            (servo_us[id] != gimbal_target[id - 6] ||
+             (Gimbal_PendingAxes() & (1U << (id - 6))))) continue;
 
         uint8_t pending = servo_report_destination[id];
         char reply[40];
@@ -351,7 +492,7 @@ void Servo_ReportUpdate(void)
              * The camera remains the source of actual physical position. */
             len = snprintf(reply, sizeof(reply), "PWM_SET,%u,%u\n",
                            (unsigned)(id + 1), (unsigned)servo_us[id]);
-            if (HAL_UART_Transmit(&huart3, (uint8_t *)reply, (uint16_t)len, 30) == HAL_OK)
+            if (Pi_Queue(reply, 0))
                 servo_report_destination[id] &= (uint8_t)~SERVO_REPORT_PI;
         }
         if ((pending & SERVO_REPORT_BT) && (int32_t)(now - servo_report_due_ms[id]) >= 0) {
@@ -396,12 +537,13 @@ uint8_t Pi_IsHeartbeatFrame(const char *frame, uint8_t length)
 
 /* Only the main loop consumes RX. The ISR may append after this snapshot,
  * but cannot reuse any of these slots until the main loop consumes them. */
-static void Bt_DiscardQueuedMotion(void)
+static void Bt_DiscardQueuedMotion(uint32_t end)
 {
-    uint8_t end = bt_rx_head;
     uint8_t selected = servo_selected;
-    for (uint8_t i = bt_rx_tail; i != end; i = (uint8_t)((i + 1U) % BT_RX_CAPACITY)) {
+    for (uint32_t pos = bt_rx_tail; (int32_t)(end - pos) > 0; ++pos) {
+        unsigned i = pos % BT_RX_CAPACITY;
         switch (bt_rx[i]) {
+        case 'M': /* A queued grant of automatic control also expires. */
         case 'F': case 'B': case 'L': case 'R': case 'Q': case 'E':
             bt_rx[i] = 0;
             break;
@@ -414,12 +556,45 @@ static void Bt_DiscardQueuedMotion(void)
     }
 }
 
-/* Hold the last commanded PWM; only explicit mode re-entry clears the latch. */
-void Pi_Hold(void)
+static void Pi_CancelReceivedMotion(uint32_t end)
 {
+    /* A later operator takeover may already protect a longer prefix. */
+    if ((int32_t)(end - pi_rx_tail) > 0 &&
+        (!pi_cancel_old_motion || (int32_t)(end - pi_stale_until) > 0)) {
+        pi_stale_until = end;
+        pi_cancel_old_motion = 1;
+    }
+}
+
+/* Revoke a queued stream including an unlatched TIM12 preload. Freeze update
+ * transfers around the snapshot so a STOP never rewinds an already-applied
+ * pair or lets a staged trajectory point through at the following overflow. */
+static void Gimbal_ClearTrajectory(void)
+{
+    if (trajectory.running) {
+        uint32_t previous_udis = htim12.Instance->CR1 & TIM_CR1_UDIS;
+        SET_BIT(htim12.Instance->CR1, TIM_CR1_UDIS);
+        if (Gimbal_PendingAxes()) {
+            GimbalOutput held = gimbal_previous;
+            Gimbal_TryWritePair(held, 3U, 0);
+            servo_us[6] = held.pulse[0];
+            servo_us[7] = held.pulse[1];
+        }
+        if (!previous_udis) CLEAR_BIT(htim12.Instance->CR1, TIM_CR1_UDIS);
+    }
+    Trajectory_Reset(&trajectory);
+}
+
+/* Hold the last commanded PWM; only explicit mode re-entry clears the latch. */
+static void Pi_HoldThrough(uint32_t end, uint32_t bt_end)
+{
+    ++pi_session;
+    Gimbal_ClearTrajectory();
+    Pi_CancelReceivedMotion(end);
     Chassis_StopNow();
-    Bt_DiscardQueuedMotion();
+    Bt_DiscardQueuedMotion(bt_end);
     gimbal_started = 0;
+    gimbal_step = gimbal_steps;
     gimbal_target[0] = servo_us[6];
     gimbal_target[1] = servo_us[7];
     servo_report_pending[6] = 0;
@@ -427,10 +602,18 @@ void Pi_Hold(void)
     pi_heartbeat_lost = 1;
 }
 
-void Pi_SetMode(uint8_t enabled)
+void Pi_Hold(void)
 {
+    Pi_HoldThrough(pi_rx_head, bt_rx_head);
+}
+
+uint8_t Pi_SetMode(uint8_t enabled)
+{
+    ++pi_session;
+    Gimbal_ClearTrajectory();
     Chassis_StopNow();
     gimbal_started = 0;
+    gimbal_step = gimbal_steps;
     gimbal_target[0] = servo_us[6];
     gimbal_target[1] = servo_us[7];
     servo_report_pending[6] = servo_report_pending[7] = 0;
@@ -439,19 +622,65 @@ void Pi_SetMode(uint8_t enabled)
     pi_heartbeat_seen = 0;
     pi_heartbeat_lost = 0;
     const char *reply = enabled ? "MODE,MAZE\n" : "MODE,MANUAL\n";
-    HAL_UART_Transmit(&huart3, (uint8_t *)reply, strlen(reply), 30);
+    if (Pi_Queue(reply, 0)) return 1;
+    Pi_Hold();  /* An unacknowledged mode transition cannot authorize motion. */
+    pi_fault_tx = 1;
+    Bt_Send((const uint8_t *)"ERR PI TX\r\n", 11);
+    return 0;
 }
 
 void Pi_HeartbeatUpdate(void)
 {
     if (!gimbal_auto_mode || pi_heartbeat_lost) return;
+    /* Timestamp the observation before consuming TC, so a previously completed
+     * on-time echo counts even if the scheduler resumes at the deadline. */
+    uint32_t now = HAL_GetTick();
+    Pi_RetireTransmission();
     uint32_t reference = pi_heartbeat_seen ? pi_heartbeat_last_ms : pi_mode_enter_ms;
-    if ((uint32_t)(HAL_GetTick() - reference) >= PI_HEARTBEAT_TIMEOUT_MS)
+    if ((int32_t)(now - reference) >= (int32_t)PI_HEARTBEAT_TIMEOUT_MS)
     {
         Pi_Hold();
-        const char *fault = "FAULT HEARTBEAT\n";
-        HAL_UART_Transmit(&huart3, (uint8_t *)fault, strlen(fault), 30);
+        pi_fault_heartbeat = 1;
         Bt_Send((uint8_t *)"PI LINK LOST\r\n", 14);
+    }
+}
+
+static void Gimbal_SetTarget(uint16_t p7, uint16_t p8)
+{
+    gimbal_target[0] = p7;
+    gimbal_target[1] = p8;
+    uint32_t span = 0;
+    for (unsigned i = 0; i < 2; ++i) {
+        gimbal_origin[i] = servo_us[6 + i];
+        int32_t delta = (int32_t)gimbal_target[i] - gimbal_origin[i];
+        uint32_t distance = (uint32_t)(delta < 0 ? -delta : delta);
+        if (distance > span) span = distance;
+    }
+    gimbal_step = 0;
+    gimbal_steps = (uint16_t)((span + GIMBAL_MAX_STEP_US - 1U) / GIMBAL_MAX_STEP_US);
+}
+
+/* GO starts one local MCU clock. Retire an endpoint only after TIM12's
+ * natural update latched the pair. A ready next segment advances in this
+ * same call; an empty non-terminal queue latches a fault and holds position. */
+static void Gimbal_TrajectoryTick(uint32_t now)
+{
+    char event[TRAJECTORY_REPLY_SIZE];
+    GimbalOutput next = Gimbal_Commanded();
+    TrajectoryTick result = Trajectory_Advance(&trajectory, next.pulse, event);
+    if (result == TRAJ_WRITE) {
+        uint8_t changed = (next.pulse[0] != servo_us[6]) |
+                          ((next.pulse[1] != servo_us[7]) << 1);
+        if (!Gimbal_TryWritePair(next, changed, 1)) return;
+        servo_us[6] = next.pulse[0];
+        servo_us[7] = next.pulse[1];
+    } else if (result == TRAJ_FAULT) {
+        Pi_Hold();
+    }
+    gimbal_last_update = now;
+    if (event[0] && !Pi_Queue(event, 0)) {
+        Pi_Hold();
+        pi_fault_tx = 1;
     }
 }
 
@@ -465,85 +694,126 @@ void Gimbal_Update(void)
 
     uint32_t now = HAL_GetTick();
 
-    // 每20ms更新一次
-    if (now - gimbal_last_update < 20)
-    {
+    uint32_t elapsed = now - gimbal_last_update;
+    if (elapsed < GIMBAL_TICK_MS) return;
+    if (trajectory.running) {
+        /* Do not let foreground jitter accumulate into a drifting time base.
+         * A full missed slot cannot be replayed as a double PWM step. */
+        if (elapsed >= 2U * GIMBAL_TICK_MS) {
+            Pi_Hold();
+            if (!Pi_Queue("FAULT TRAJ TIMING\n", 0)) pi_fault_tx = 1;
+        } else if (!Gimbal_PendingAxes()) {
+            Gimbal_TrajectoryTick(gimbal_last_update + GIMBAL_TICK_MS);
+        }
+        return;
+    }
+    if (Gimbal_PendingAxes()) return;
+    if (gimbal_step >= gimbal_steps) {
+        gimbal_last_update = now;
         return;
     }
 
-    gimbal_last_update = now;
-
-    for (int i = 0; i < 2; i++)
-    {
-        int servo_index = 6 + i;
-
-        uint16_t current = servo_us[servo_index];
-        uint16_t previous = current;
-        uint16_t target  = gimbal_target[i];
-
-        // 每次最多改变10us
-        if (current < target)
-        {
-            uint16_t step = target - current;
-
-            if (step > 10)
-            {
-                step = 10;
-            }
-
-            current += step;
-        }
-        else if (current > target)
-        {
-            uint16_t step = current - target;
-
-            if (step > 10)
-            {
-                step = 10;
-            }
-
-            current -= step;
-        }
-
-        servo_us[servo_index] = current;
-
-        /* Let the last PWM change settle before announcing PWM_SET. */
-        if (current != previous && servo_report_pending[servo_index])
-        {
-            servo_report_due_ms[servo_index] = now + SERVO_REPORT_WAIT_MS;
-            servo_report_pi_due_ms[servo_index] = now + 20U;
-        }
-
-        __HAL_TIM_SET_COMPARE(
-            servo_timer[servo_index],
-            servo_channel[servo_index],
-            current
-        );
+    uint16_t step = gimbal_step + 1U;
+    GimbalOutput next = Gimbal_Commanded();
+    uint8_t changed_axes = 0;
+    for (unsigned i = 0; i < 2; ++i) {
+        int32_t delta = (int32_t)gimbal_target[i] - gimbal_origin[i];
+        /* Signed division rounds toward the origin so each moving axis
+         * reaches its exact endpoint on the last shared step. */
+        next.pulse[i] = (uint16_t)(gimbal_origin[i] + delta * step / gimbal_steps);
+        if (next.pulse[i] != servo_us[6 + i]) changed_axes |= (uint8_t)(1U << i);
     }
+    if (!Gimbal_TryWritePair(next, changed_axes, 1)) return;
+    gimbal_step = step;
+    gimbal_last_update = now;
+    now = HAL_GetTick();
+    for (unsigned i = 0; i < 2; ++i) {
+        unsigned id = 6 + i;
+        servo_us[id] = next.pulse[i];
+        if ((changed_axes & (1U << i)) && servo_report_pending[id]) {
+            servo_report_due_ms[id] = now + SERVO_REPORT_WAIT_MS;
+            servo_report_pi_due_ms[id] = now + GIMBAL_TICK_MS;
+        }
+    }
+}
+
+/* strtol bounds overflowing numbers. Never narrow to a pulse before checking
+ * the complete decimal field and its electrical range. */
+static uint8_t Pi_ParseTarget(const char *line, long *p7, long *p8)
+{
+    if (strncmp(line, "G,", 2) != 0) return 0;
+    char *end;
+    const char *field = line + 2;
+    *p7 = strtol(field, &end, 10);
+    if (end == field || *end != ',') return 0;
+    field = end + 1;
+    *p8 = strtol(field, &end, 10);
+    return end != field && *end == 0;
+}
+
+static uint8_t Gimbal_AcceptTarget(uint16_t p7, uint16_t p8)
+{
+    GimbalOutput start = Gimbal_Commanded();
+    uint8_t enable = (uint8_t)(3U & ~start.enabled);
+    for (unsigned i = 0; i < 2; ++i) {
+        if (enable & (1U << i)) start.pulse[i] = 1500U;
+    }
+    start.enabled = 3U;
+    if (!Gimbal_TryWritePair(start, enable, 1)) return 0;
+    if (gimbal_started && gimbal_target[0] == p7 && gimbal_target[1] == p8) return 1;
+    if (!gimbal_started) {
+        /* Energize disabled channels at neutral before starting the segment. */
+        servo_us[6] = start.pulse[0];
+        servo_us[7] = start.pulse[1];
+        servo_enabled[6] = servo_enabled[7] = 1;
+        gimbal_started = 1;
+        gimbal_last_update = HAL_GetTick();
+    }
+    Gimbal_SetTarget(p7, p8);
+    Servo_QueueReport(6, SERVO_REPORT_PI | SERVO_REPORT_BT);
+    Servo_QueueReport(7, SERVO_REPORT_PI | SERVO_REPORT_BT);
+    return 1;
 }
 
 void Gimbal_ProcessCommand(void)
 {
-    static char frame[32];
+    static char frame[TRAJECTORY_LINE_SIZE];
     static uint8_t index = 0;
-    static uint8_t discard = 0;
+    static uint8_t discard = 0, stale_frame;
+    static uint32_t frame_session;
 
-    // 逐字节读取USART3接收缓冲区
-    while (pi_rx_corrupt || pi_rx_tail != pi_rx_head)
-    {
-        if (pi_rx_corrupt) {
-            __disable_irq();
-            pi_rx_tail = pi_rx_head;
-            pi_rx_corrupt = 0;
-            __enable_irq();
-            index = 0;
-            discard = 1;  /* Only resume after an intact newline. */
-            continue;
-        }
-        uint8_t ch = pi_rx_buffer[pi_rx_tail];
-
-        pi_rx_tail =
-            (uint8_t)((pi_rx_tail + 1) % PI_RX_SIZE);
+    /* Snapshot STOP and its byte boundary together. IRQs never write PWM. */
+    __disable_irq();
+    uint32_t stops = pi_stop_count;
+    uint32_t cutoff = pi_stop_end;
+    uint32_t bt_cutoff = pi_stop_bt_end;
+    uint8_t corrupt = pi_rx_corrupt;
+    if (corrupt) {
+        pi_rx_tail = pi_rx_head;
+        pi_rx_corrupt = 0;
+        /* The ISR still sees line boundaries while the ordinary ring is full. */
+        discard = pi_stop_match != 0;
+    }
+    __enable_irq();
+    if (corrupt) {
+        index = stale_frame = 0;
+        pi_cancel_old_motion = 0;
+        pi_fault_rx = 1;
+    }
+    if (stops != pi_stops_held || corrupt) {
+        Pi_HoldThrough(corrupt ? pi_rx_tail : cutoff, corrupt ? bt_rx_head : bt_cutoff);
+        pi_stops_held = stops;
+    }
+    Pi_TxTask();
+    /* One solicited reply at a time. This preserves order and, in particular,
+     * makes a following G wait for the heartbeat echo to finish on the wire. */
+    if (pi_tx_head != pi_tx_tail) return;
+    for (unsigned budget = 0; budget < 32U && pi_rx_tail != pi_rx_head; ++budget) {
+        uint8_t ch = pi_rx_buffer[pi_rx_tail % PI_RX_SIZE];
+        ++pi_rx_tail;
+        if (pi_cancel_old_motion) stale_frame = 1;
+        if (pi_cancel_old_motion && pi_rx_tail == pi_stale_until)
+            pi_cancel_old_motion = 0;
 
         // 收到换行符，说明一条指令结束
         if (ch == '\n')
@@ -553,143 +823,115 @@ void Gimbal_ProcessCommand(void)
                 frame[index] = '\0';
                 Pi_HeartbeatUpdate();
 
-                /* Echo the complete heartbeat back on the SAME USART3. */
-                if (Pi_IsHeartbeatFrame(frame, index))
-                {
-                    frame[index] = '\n';
-                    HAL_StatusTypeDef echo_status =
-                        HAL_UART_Transmit(&huart3, (uint8_t *)frame,
-                                          (uint16_t)(index + 1), 30);
-                    frame[index] = '\0';
-
-                    if (echo_status == HAL_OK)
-                    {
-                        pi_heartbeat_last_ms = HAL_GetTick();
-                        pi_heartbeat_seen = 1;
-                        /* A heartbeat never clears a latched fault. */
-
-                        /* The operator sees a heartbeat on HC-05 every second. */
-                        if (gimbal_auto_mode && Bt_Free() >= 144U)
-                        {
-                            char status[48];
-                            int len = snprintf(status, sizeof(status),
-                                               "PI OK %s\r\n", frame);
-                            if (len > 0 && len < (int)sizeof(status))
-                            {
-                                Bt_Send((uint8_t *)status, (uint16_t)len);
-                            }
-                        }
-                    }
+                uint8_t stale = stale_frame || frame_session != pi_session;
+                if (stale &&
+                    (frame[0] == 'G' || Trajectory_IsCommand(frame) || strncmp(frame, "MODE,", 5) == 0)) {
+                    Pi_Queue("ERR NOT_READY\n", 0);
+                }
+                else if (Pi_IsHeartbeatFrame(frame, index)) {
+                    /* The buffer also needs a NUL; maximum accepted input is
+                     * 31 bytes, plus LF. Keep the original parse buffer intact. */
+                    char echo[sizeof(frame) + 1];
+                    memcpy(echo, frame, index);
+                    echo[index] = '\n';
+                    echo[index + 1U] = 0;
+                    Pi_Queue(echo, !stale);
                 }
                 else if (strncmp(frame, "ST,", 3) == 0) { StartCheck_Reply(frame); }
                 else if (strcmp(frame, "VERSION") == 0)
                 {
                     const char *reply = "VERSION,ELECTRICAL_SAFE_1\n";
-                    HAL_UART_Transmit(&huart3, (uint8_t *)reply, strlen(reply), 30);
+                    Pi_Queue(reply, 0);
                 }
                 else if (strcmp(frame, "STOP") == 0)
                 {
-                    Pi_Hold();
-                    HAL_UART_Transmit(&huart3, (uint8_t *)"OK STOP\n", 8, 30);
+                    /* A complete STOP was handled out of band before dispatch. */
+                    (void)0;
                 }
                 else if (strcmp(frame, "MODE,MAZE") == 0) {
-                    Bt_DiscardQueuedMotion();
+                    Bt_DiscardQueuedMotion(bt_rx_head);
                     Pi_SetMode(1);
                 }
                 else if (strcmp(frame, "MODE,MANUAL") == 0) {
-                    Bt_DiscardQueuedMotion();
+                    Bt_DiscardQueuedMotion(bt_rx_head);
                     Pi_SetMode(0);
                 }
                 else if (strcmp(frame, "STATUS") == 0)
                 {
                     char reply[80];
-                    int n = snprintf(reply, sizeof(reply), "STATE,%u,%u,%u,%u,%u,%u,%u\n",
+                    /* Auto reports both axes from one natural-latch snapshot.
+                     * Manual STATUS retains the stored setpoints/enables. */
+                    GimbalOutput pair = gimbal_auto_mode ?
+                        (Gimbal_PendingAxes() ? gimbal_previous : gimbal_preload) : Gimbal_Commanded();
+                    snprintf(reply, sizeof(reply), "STATE,%u,%u,%u,%u,%u,%u,%u\n",
                         gimbal_auto_mode, pi_heartbeat_lost, pi_heartbeat_seen,
-                        servo_us[6], servo_us[7], servo_enabled[6], servo_enabled[7]);
-                    HAL_UART_Transmit(&huart3, (uint8_t *)reply, n, 30);
+                        pair.pulse[0], pair.pulse[1], pair.enabled & 1U, (pair.enabled >> 1) & 1U);
+                    Pi_Queue(reply, 0);
                 }
                 else if (strcmp(frame, "LIMITS") == 0)
                 {
                     const char *reply = "LIMITS,500,2500,500,2500,1000,3000\n";
-                    HAL_UART_Transmit(&huart3, (uint8_t *)reply, strlen(reply), 30);
+                    Pi_Queue(reply, 0);
+                }
+                else if (Trajectory_IsCommand(frame)) {
+                    char reply[TRAJECTORY_REPLY_SIZE];
+                    GimbalOutput held = Gimbal_Commanded();
+                    bool ready = gimbal_auto_mode && !pi_heartbeat_lost && pi_heartbeat_seen &&
+                                 held.enabled == 3U && gimbal_step >= gimbal_steps &&
+                                 (trajectory.last_id || !Gimbal_PendingAxes());
+                    bool was_running = trajectory.running;
+                    Trajectory_Command(&trajectory, frame, ready, held.pulse, reply);
+                    if (!was_running && trajectory.running) {
+                        gimbal_started = 1;
+                        gimbal_last_update = HAL_GetTick();
+                    }
+                    Pi_Queue(reply, 0);
+                }
+                else if (frame[0] == 'G' && trajectory.last_id) {
+                    Pi_Queue("ERR TRAJ ACTIVE\n", 0);
                 }
                 else if (frame[0] == 'G' && (!gimbal_auto_mode || pi_heartbeat_lost || !pi_heartbeat_seen))
                 {
                     const char *reply = "ERR NOT_READY\n";
-                    HAL_UART_Transmit(&huart3, (uint8_t *)reply, strlen(reply), 30);
+                    Pi_Queue(reply, 0);
                 }
                 /* Gimbal commands only run with a live, explicitly armed session. */
                 else if (gimbal_auto_mode && !pi_heartbeat_lost && pi_heartbeat_seen)
                 {
-                    int p7, p8;
-                    char extra;
-
-                    if (sscanf(frame, "G,%d,%d%c", &p7, &p8, &extra) == 2)
+                    long p7, p8;
+                    if (Pi_ParseTarget(frame, &p7, &p8))
                     {
-                        if (p7 >= GIMBAL7_MIN_US &&
-                            p7 <= GIMBAL7_MAX_US &&
-                            p8 >= GIMBAL8_MIN_US &&
-                            p8 <= GIMBAL8_MAX_US)
+                        if (p7 >= (long)GIMBAL7_MIN_US &&
+                            p7 <= (long)GIMBAL7_MAX_US &&
+                            p8 >= (long)GIMBAL8_MIN_US &&
+                            p8 <= (long)GIMBAL8_MAX_US)
                         {
-                            uint8_t changed = !gimbal_started ||
-                                gimbal_target[0] != (uint16_t)p7 ||
-                                gimbal_target[1] != (uint16_t)p8;
-
-                            gimbal_target[0] = (uint16_t)p7;
-                            gimbal_target[1] = (uint16_t)p8;
-
-                            if (!gimbal_started)
-                            {
-                                /* Enable disconnected servos at neutral first;
-                                   do not jump immediately to an extreme. */
-                                if (!servo_enabled[6])
-                                {
-                                    servo_us[6] = 1500;
-                                    servo_enabled[6] = 1;
-                                    __HAL_TIM_SET_COMPARE(
-                                        &htim12, TIM_CHANNEL_1, servo_us[6]);
-                                }
-
-                                if (!servo_enabled[7])
-                                {
-                                    servo_us[7] = 1500;
-                                    servo_enabled[7] = 1;
-                                    __HAL_TIM_SET_COMPARE(
-                                        &htim12, TIM_CHANNEL_2, servo_us[7]);
-                                }
-
-                                gimbal_started = 1;
-                                gimbal_last_update = HAL_GetTick();
-                            }
-
-                            /* Repeated identical G commands don't postpone
-                               completion reports indefinitely. */
-                            if (changed)
-                            {
-                                Servo_QueueReport(6, SERVO_REPORT_PI | SERVO_REPORT_BT);
-                                Servo_QueueReport(7, SERVO_REPORT_PI | SERVO_REPORT_BT);
-                            }
-
-                            HAL_UART_Transmit(&huart3,
-                                              (uint8_t *)"OK G\n", 5, 20);
+                            Pi_Queue(Gimbal_AcceptTarget((uint16_t)p7, (uint16_t)p8) ?
+                                     "OK G\n" : "ERR NOT_READY\n", 0);
                         }
                         else
                         {
-                            HAL_UART_Transmit(&huart3,
-                                              (uint8_t *)"ERR RANGE\n", 10, 20);
+                            Pi_Queue("ERR RANGE\n", 0);
                         }
+                    } else if (frame[0] == 'G') {
+                        Pi_Queue("ERR FORMAT\n", 0);
                     }
                 }
             }
 
+            if (discard && index >= 4U && !strncmp(frame, "SEG,", 4))
+                Pi_Queue("ERR FORMAT\n", 0);
             // 清空当前帧，准备接收下一条
             index = 0;
-            discard = 0;
+            discard = stale_frame = 0;
+            return;  /* At most one complete request per scheduling pass. */
         }
         else if (ch != '\r' && !discard)
         {
-            if (index < sizeof(frame) - 1)
+            if (ch >= 32U && ch <= 126U && index < sizeof(frame) - 1 &&
+                (index < 31U || strncmp(frame, "SEG,", 4) == 0))
             {
+                if (index == 0) frame_session = pi_session;
                 frame[index++] = (char)ch;
             }
             else
@@ -705,15 +947,17 @@ static void Match_HandleBluetooth(uint8_t command)
     if (StartCheck_BtByte(command)) return;
     switch (command) {
     case 'M':
-        Pi_SetMode(1);
+        Pi_CancelReceivedMotion(pi_rx_head);
+        if (!Pi_SetMode(1)) return;
         Bt_Send((const uint8_t *)"MAZE ON\r\n", 9);
         return;
     case 'N':
-        Pi_SetMode(0);
+        Pi_CancelReceivedMotion(pi_rx_head);
+        if (!Pi_SetMode(0)) return;
         Bt_Send((const uint8_t *)"MAZE OFF\r\n", 10);
         return;
     case 'S':
-        if (gimbal_auto_mode) Pi_Hold();  /* Holds both the gimbal and the chassis. */
+        if (gimbal_auto_mode) Pi_HoldThrough(pi_rx_head, bt_rx_tail);
         else Chassis_StopNow();
         Bt_Send((const uint8_t *)"OK S\r\n", 6);
         return;
@@ -732,8 +976,8 @@ static void Match_HandleBluetooth(uint8_t command)
 
     uint8_t id = servo_selected;
     if (command == 'Z') {
-        __HAL_TIM_SET_COMPARE(servo_timer[id], servo_channel[id], 0);
         servo_enabled[id] = 0;
+        Servo_WriteManual(id);
         servo_report_pending[id] = 0;
         Bt_Send((const uint8_t *)"SERVO OFF\r\n", 11);
         return;
@@ -749,7 +993,7 @@ static void Match_HandleBluetooth(uint8_t command)
         if (servo_us[id] == next) return;
         servo_us[id] = (uint16_t)next;
     }
-    __HAL_TIM_SET_COMPARE(servo_timer[id], servo_channel[id], servo_us[id]);
+    Servo_WriteManual(id);
     Servo_QueueReport(id, SERVO_REPORT_BT);
     if (command == 'C') Bt_Send((const uint8_t *)"SERVO ON\r\n", 10);
 }
@@ -759,20 +1003,39 @@ static void Match_ProcessBluetooth(void)
     uint8_t command = 0;
     __disable_irq();
     uint8_t overflow = bt_rx_overflow;
+    if (!overflow && bt_rx_tail != bt_rx_head &&
+        (pi_stop_count != pi_stops_held || pi_rx_corrupt)) {
+        uint8_t next = bt_rx[bt_rx_tail % BT_RX_CAPACITY];
+        if (next != 'N' && next != 'S') {
+            __enable_irq();
+            return;  /* Let the Pi stop take effect before another action. */
+        }
+    }
     if (overflow) {
         bt_rx_tail = bt_rx_head;
         bt_rx_overflow = 0;
     } else if (bt_rx_tail != bt_rx_head) {
-        command = bt_rx[bt_rx_tail];
-        bt_rx_tail = (uint8_t)((bt_rx_tail + 1U) % BT_RX_CAPACITY);
+        command = bt_rx[bt_rx_tail % BT_RX_CAPACITY];
+        ++bt_rx_tail;
     }
     __enable_irq();
     if (overflow) {
-        Chassis_StopNow();
+        if (gimbal_auto_mode) Pi_Hold();
+        else Chassis_StopNow();
         Bt_Send((const uint8_t *)"ERR BT RX\r\n", 11);
     } else if (command) {
         Match_HandleBluetooth(command);
     }
+}
+
+static void Match_UpdateChassis(void)
+{
+    /* The Pi IRQ can post a stop between parsing and motor dispatch. */
+    if (pi_stop_count != pi_stops_held || pi_rx_corrupt || bt_rx_overflow) {
+        Chassis_StopNow();
+        return;
+    }
+    Chassis_Task();
 }
 
 /* USER CODE END 0 */
@@ -867,7 +1130,7 @@ if (HAL_UART_Receive_IT(
     Servo_ReportUpdate();
     Pi_HeartbeatUpdate();
     Match_ProcessBluetooth();
-    Chassis_Task();
+    Match_UpdateChassis();
     StartCheck_Update();
     AppSerial_Task();
   }
@@ -1510,7 +1773,10 @@ static void MX_GPIO_Init(void)
 /* USER CODE BEGIN 4 */
 void HAL_UART_TxCpltCallback(UART_HandleTypeDef *huart)
 {
-    if (huart->Instance == UART5) {
+    if (huart->Instance == USART3 && pi_tx_active) {
+        pi_tx_done_ms = HAL_GetTick();
+        pi_tx_done = 1;
+    } else if (huart->Instance == UART5) {
         bt_tx_tail = (uint16_t)((bt_tx_tail + bt_tx_active) % BT_TX_CAPACITY);
         bt_tx_active = 0;
     }
@@ -1523,6 +1789,7 @@ void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart)
         if (huart->RxState == HAL_UART_STATE_READY)
             HAL_UART_Receive_IT(&huart5, &bt_rx_byte, 1);
     } else if (huart->Instance == USART3) {
+        pi_stop_match = 5;  /* Require a clean line after a UART error. */
         pi_rx_corrupt = 1;
         if (huart->RxState == HAL_UART_STATE_READY)
             HAL_UART_Receive_IT(&huart3, &pi_rx_byte, 1);
@@ -1532,26 +1799,43 @@ void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart)
 void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
 {
     if (huart->Instance == UART5) {
-        uint8_t next = (uint8_t)((bt_rx_head + 1U) % BT_RX_CAPACITY);
-        if (huart->ErrorCode || next == bt_rx_tail) bt_rx_overflow = 1;
+        if (huart->ErrorCode || bt_rx_head - bt_rx_tail >= BT_RX_CAPACITY - 1U)
+            bt_rx_overflow = 1;
         else {
-            bt_rx[bt_rx_head] = bt_rx_byte;
-            bt_rx_head = next;
+            bt_rx[bt_rx_head % BT_RX_CAPACITY] = bt_rx_byte;
+            ++bt_rx_head;
         }
         HAL_UART_Receive_IT(&huart5, &bt_rx_byte, 1);
         return;
     }
     if (huart->Instance == USART3)
     {
-        uint8_t next =
-            (uint8_t)((pi_rx_head + 1) % PI_RX_SIZE);
-
-        // 缓冲区没满，保存新收到的字节
-        if (huart->ErrorCode || next == pi_rx_tail) {
+        /* Recognize the legacy exact ASCII line independently of ordinary
+         * queue space. An ISR only posts an event; the main loop owns motors. */
+        uint8_t byte = pi_rx_byte;
+        if (huart->ErrorCode) {
             pi_rx_corrupt = 1;
+            pi_stop_match = 5;
         } else {
-            pi_rx_buffer[pi_rx_head] = pi_rx_byte;
-            pi_rx_head = next;
+            if (pi_rx_head - pi_rx_tail < PI_RX_SIZE - 1U) {
+                pi_rx_buffer[pi_rx_head % PI_RX_SIZE] = byte;
+                ++pi_rx_head;
+            } else {
+                pi_rx_corrupt = 1;
+            }
+            if (byte == '\n') {
+                if (pi_stop_match == 4U) {
+                    pi_stop_end = pi_rx_head;
+                    pi_stop_bt_end = bt_rx_head;
+                    ++pi_stop_count;
+                }
+                pi_stop_match = 0;
+            } else if (byte != '\r') {
+                if (pi_stop_match < 4U && byte == (uint8_t)"STOP"[pi_stop_match])
+                    ++pi_stop_match;
+                else
+                    pi_stop_match = 5;
+            }
         }
 
         // 继续接收下一个字节

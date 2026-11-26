@@ -401,6 +401,11 @@
               <FilePath>../Core/Src/chassis.c</FilePath>
             </File>
             <File>
+              <FileName>trajectory.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>../Core/Src/trajectory.c</FilePath>
+            </File>
+            <File>
               <FileName>speed_control.c</FileName>
               <FileType>1</FileType>
               <FilePath>../Core/Src/speed_control.c</FilePath>
