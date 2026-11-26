@@ -21,7 +21,7 @@ core_sources = [core / name for name in (
 additional_sources = sorted(set(core.glob('*.c')).difference(core_sources))
 sources = core_sources + additional_sources + [here / 'startup_stm32f407vetx.s']
 for entry in xml.findall('.//FilePath'):
- path=(base/'MDK-ARM'/entry.text.replace('\\','/')).resolve()
+ path=(base/entry.text.replace('\\','/')).resolve()
  if '/Drivers/' in str(path) and path.suffix=='.c':sources.append(path)
 build=here/'build';build.mkdir(exist_ok=True);objects=[]
 for i,src in enumerate(sources):
