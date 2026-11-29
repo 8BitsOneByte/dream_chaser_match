@@ -1,0 +1,7 @@
+ExitOnError 1
+r
+h
+loadfile dream_chaser_f407ve_servo4_1300_69e14fd5.hex
+r
+g
+exit

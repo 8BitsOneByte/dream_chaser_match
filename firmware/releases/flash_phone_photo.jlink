@@ -1,0 +1,7 @@
+ExitOnError 1
+r
+h
+loadfile dream_chaser_f407ve_phone_photo_a38bed4e.hex
+r
+g
+exit

@@ -4,6 +4,8 @@
 #include "app_serial.h"
 #include "speed_control.h"
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 
 extern TIM_HandleTypeDef htim8;
 extern UART_HandleTypeDef huart5;
@@ -13,11 +15,15 @@ static uint32_t motor_last_cmd_ms = 0;
 #define MOTOR_PWM_MAX 800
 #define DRIVE_DEFAULT_RPM 100
 #define DRIVE_MIN_RPM      40
-#define DRIVE_MAX_RPM     120
+#define DRIVE_MAX_RPM     250
+#define OPEN_MAX_GEAR     120
 #define DRIVE_RPM_STEP     10
 #define DRIVE_START_RPM    20
 
 static int16_t drive_rpm = DRIVE_DEFAULT_RPM;
+/* Percentages of the chosen gear. Kept in body coordinates so a live gear
+ * change preserves angle even after previous wheel-speed rounding. */
+static int16_t forward_percent, left_percent, turn_percent;
 
 
 // 四台电机的PWM通道：A、B、C、D
@@ -54,6 +60,8 @@ static int16_t motor_target[4] = {0};
 
 // 四轮经过斜坡的目标转速（有符号 RPM）
 static int16_t motor_current[4] = {0};
+static int16_t ramp_origin[4];
+static int ramp_span, ramp_progress;
 
 // 电机更新计时
 static uint32_t motor_update_ms = 0;
@@ -137,53 +145,36 @@ static void Motor_SetPower(uint8_t id, int16_t power)
     }
 }
 
-static void Chassis_Move(
-    int16_t forward,
-    int16_t left,
-    int16_t turn
-)
+static void Chassis_SetTargets(void)
 {
-    // 麦克纳姆轮运动学计算
-    int16_t wheel[4];
-
-    // A电机：左前轮
-    wheel[0] = forward + left + turn;
-
-    // B电机：左后轮
-    wheel[1] = forward - left + turn;
-
-    // C电机：右后轮
-    wheel[2] = forward + left - turn;
-
-    // D电机：右前轮
-    wheel[3] = forward - left - turn;
-
-    // 找到最大绝对速度
-    int16_t max_speed = drive_rpm;
-
-    for (int i = 0; i < 4; i++)
-    {
-        int16_t value = wheel[i];
-
-        if (value < 0)
-        {
-            value = -value;
-        }
-
-        if (value > max_speed)
-        {
-            max_speed = value;
-        }
+    /* A/B/C/D: front left, rear left, rear right, front right. Scale the
+     * four wheels together when their mix would exceed the selected gear. */
+    const int wheel[4] = {
+        forward_percent + left_percent + turn_percent,
+        forward_percent - left_percent + turn_percent,
+        forward_percent + left_percent - turn_percent,
+        forward_percent - left_percent - turn_percent
+    };
+    int scale = 100;
+    for (int i = 0; i < 4; i++) {
+        if (abs(wheel[i]) > scale) scale = abs(wheel[i]);
     }
-
-    // 按同一比例限制各轮目标转速（RPM）
-    for (int i = 0; i < 4; i++)
-    {
-        motor_target[i] =
-            wheel[i] * drive_rpm / max_speed;
-
-        motor_target[i] *= motor_polarity[i];
+    int16_t target[4];
+    for (int i = 0; i < 4; i++) {
+        target[i] = (int16_t)(wheel[i] * motor_polarity[i] * drive_rpm / scale);
     }
+    if (memcmp(target, motor_target, sizeof(target)) == 0) return;
+    memcpy(motor_target, target, sizeof(target));
+    ramp_span = ramp_progress = 0;
+    for (int i = 0; i < 4; i++) {
+        if (!chassis_running && SpeedControl_IsClosedLoop()) {
+            motor_current[i] = (int16_t)(target[i] * DRIVE_START_RPM / drive_rpm);
+        }
+        ramp_origin[i] = motor_current[i];
+        int distance = abs(target[i] - motor_current[i]);
+        if (distance > ramp_span) ramp_span = distance;
+    }
+    if (!chassis_running) motor_update_ms = HAL_GetTick();
 }
 
 
@@ -205,19 +196,14 @@ static void Chassis_Update(void)
     }
     motor_update_ms = now;
 
-    for (int i = 0; i < 4; i++)
-    {
-        if (motor_current[i] < motor_target[i])
-        {
-            int16_t difference = motor_target[i] - motor_current[i];
-            motor_current[i] += (difference > MOTOR_RAMP_STEP)
-                              ? MOTOR_RAMP_STEP : difference;
-        }
-        else if (motor_current[i] > motor_target[i])
-        {
-            int16_t difference = motor_current[i] - motor_target[i];
-            motor_current[i] -= (difference > MOTOR_RAMP_STEP)
-                              ? MOTOR_RAMP_STEP : difference;
+    ramp_progress += MOTOR_RAMP_STEP;
+    if (ramp_progress > ramp_span) ramp_progress = ramp_span;
+    for (int i = 0; i < 4; i++) {
+        /* One ramp progress for every wheel, including on a direction change:
+         * independent clamping would initially steer a diagonal as a straight. */
+        if (ramp_span != 0) {
+            motor_current[i] = (int16_t)(ramp_origin[i] +
+                (motor_target[i] - ramp_origin[i]) * ramp_progress / ramp_span);
         }
 
         /* In open-loop mode, apply the ramped command directly.
@@ -239,6 +225,7 @@ void Chassis_StopNow(void)
         Motor_SetPower((uint8_t)i, 0);
     }
 
+    ramp_span = ramp_progress = 0;
     SpeedControl_Stop();
     chassis_running = 0;
 }
@@ -277,16 +264,75 @@ void Chassis_Init(void)
 void Chassis_Task(void)
 {
     Chassis_Update();
-    if (SpeedControl_Update(motor_current, Motor_SetPower))
-    {
-        Chassis_StopNow();
-        AppSerial_Send(
-            &huart5, (uint8_t *)"ERR ENCODER STOP\r\n", 18);
+    SpeedControl_Update(motor_current, Motor_SetPower);
+}
+
+static int Chassis_MaxGear(void)
+{
+    /* Only PI mode has RPM feedback. Keep the existing open-loop duty range. */
+    return SpeedControl_IsClosedLoop() ? DRIVE_MAX_RPM : OPEN_MAX_GEAR;
+}
+
+void Chassis_SetGear(uint16_t rpm, uint8_t auto_mode)
+{
+    if (auto_mode) return;
+    if (rpm < DRIVE_MIN_RPM || rpm > Chassis_MaxGear() || rpm % DRIVE_RPM_STEP != 0) {
+        AppSerial_Send(&huart5, (const uint8_t *)"ERR SPEED\r\n", 11);
+        return;
     }
+    drive_rpm = (int16_t)rpm;
+    if (chassis_running) Chassis_SetTargets();
+
+    char reply[24];
+    int length = snprintf(reply, sizeof(reply), "SPEED,%d\r\n", (int)drive_rpm);
+    if (length > 0 && length < (int)sizeof(reply))
+        AppSerial_Send(&huart5, (const uint8_t *)reply, (uint16_t)length);
+}
+
+static void Chassis_Drive(int16_t forward, int16_t left, int16_t turn)
+{
+    if (SpeedControl_IsClosedLoop() && !SpeedControl_HasCalibration()) {
+        AppSerial_Send(&huart5, (const uint8_t *)"ERR CPR UNKNOWN\r\n", 17);
+        return;
+    }
+    if (forward == 0 && left == 0 && turn == 0) {
+        Chassis_StopNow();
+    } else {
+        forward_percent = forward;
+        left_percent = left;
+        turn_percent = turn;
+        Chassis_SetTargets();
+        motor_last_cmd_ms = HAL_GetTick();
+        chassis_running = 1;
+    }
+    AppSerial_Send(&huart5, (const uint8_t *)"OK D\r\n", 6);
+}
+
+void Chassis_DriveBody(int16_t forward_pc, int16_t left_pc, int16_t turn_pc, uint8_t auto_mode)
+{
+    if (!auto_mode && forward_pc >= -100 && forward_pc <= 100 &&
+        left_pc >= -100 && left_pc <= 100 && turn_pc >= -100 && turn_pc <= 100) {
+        Chassis_Drive(forward_pc, left_pc, turn_pc);
+    }
+}
+
+void Chassis_DriveVector(int16_t forward_pc, int16_t left_pc, uint8_t auto_mode)
+{
+    Chassis_DriveBody(forward_pc, left_pc, 0, auto_mode);
 }
 
 void Chassis_HandleBluetooth(uint8_t bt_cmd, uint8_t auto_mode)
 {
+    if (bt_cmd == 0x60U) {
+        /* Separate probe keeps the exact capability reply used by v0.4. */
+        AppSerial_Send(&huart5, (const uint8_t *)"MIX,1\r\n", 7);
+        return;
+    }
+    if (bt_cmd == '~') {
+        /* Version 2: proportional vector, absolute gear and absolute servo. */
+        AppSerial_Send(&huart5, (const uint8_t *)"CTRL,2,250\r\n", 12);
+        return;
+    }
     if (bt_cmd == 'J')
     {
         char reply[80];
@@ -359,123 +405,27 @@ void Chassis_HandleBluetooth(uint8_t bt_cmd, uint8_t auto_mode)
     else if (bt_cmd == 'O')
     {
         Chassis_StopNow();
-        if (SpeedControl_HasFault())
-        {
-            AppSerial_Send(
-                &huart5, (uint8_t *)"ERR ENCODER STOP\r\n", 18);
-            return;
-        }
         SpeedControl_SetClosedLoop(false);
+        if (drive_rpm > OPEN_MAX_GEAR) drive_rpm = OPEN_MAX_GEAR;
         AppSerial_Send(
             &huart5, (uint8_t *)"PI OFF\r\n", 8);
     }
     else if (!auto_mode && (bt_cmd == '<' || bt_cmd == '>'))
     {
-        int16_t previous_rpm = drive_rpm;
-        if (bt_cmd == '<' && drive_rpm > DRIVE_MIN_RPM)
-        {
-            drive_rpm -= DRIVE_RPM_STEP;
-        }
-        else if (bt_cmd == '>' && drive_rpm < DRIVE_MAX_RPM)
-        {
-            drive_rpm += DRIVE_RPM_STEP;
-        }
-
-        if (chassis_running && drive_rpm != previous_rpm)
-        {
-            for (int i = 0; i < 4; i++)
-            {
-                motor_target[i] = (int16_t)((int32_t)motor_target[i] * drive_rpm / previous_rpm);
-            }
-        }
-
-        char reply[24];
-        int length = snprintf(reply, sizeof(reply), "SPEED,%d\r\n", (int)drive_rpm);
-        if (length > 0 && length < (int)sizeof(reply))
-        {
-            AppSerial_Send(&huart5, (uint8_t *)reply, (uint16_t)length);
-        }
+        int next = drive_rpm + (bt_cmd == '>' ? DRIVE_RPM_STEP : -DRIVE_RPM_STEP);
+        if (next < DRIVE_MIN_RPM) next = DRIVE_MIN_RPM;
+        if (next > Chassis_MaxGear()) next = Chassis_MaxGear();
+        Chassis_SetGear((uint16_t)next, 0);
     }
-
-    // 六个方向控制指令
-    else if (!auto_mode &&
-            (bt_cmd == 'F' ||
-             bt_cmd == 'B' ||
-             bt_cmd == 'L' ||
-             bt_cmd == 'R' ||
-             bt_cmd == 'Q' ||
-             bt_cmd == 'E'))
-    {
-        if (SpeedControl_HasFault())
-        {
-            AppSerial_Send(
-                &huart5, (uint8_t *)"ERR ENCODER STOP\r\n", 18);
-            return;
+    else if (!auto_mode) {
+        switch (bt_cmd) {
+        case 'F': Chassis_Drive(100, 0, 0); break;
+        case 'B': Chassis_Drive(-100, 0, 0); break;
+        case 'L': Chassis_Drive(0, 100, 0); break;
+        case 'R': Chassis_Drive(0, -100, 0); break;
+        case 'Q': Chassis_Drive(0, 0, 100); break;
+        case 'E': Chassis_Drive(0, 0, -100); break;
         }
-        if (SpeedControl_IsClosedLoop() && !SpeedControl_HasCalibration())
-        {
-            AppSerial_Send(
-                &huart5, (uint8_t *)"ERR CPR UNKNOWN\r\n", 17);
-            return;
-        }
-
-        int16_t forward = 0;
-        int16_t left = 0;
-        int16_t turn = 0;
-
-        switch (bt_cmd)
-        {
-            case 'F':
-                forward = drive_rpm;
-                break;
-
-            case 'B':
-                forward = -drive_rpm;
-                break;
-
-            case 'L':
-                left = drive_rpm;
-                break;
-
-            case 'R':
-                left = -drive_rpm;
-                break;
-
-            case 'Q':
-                turn = drive_rpm;
-                break;
-
-            case 'E':
-                turn = -drive_rpm;
-                break;
-
-            default:
-                break;
-        }
-
-        // 计算四轮目标转速
-        Chassis_Move(forward, left, turn);
-        if (!chassis_running && SpeedControl_IsClosedLoop())
-        {
-            /* Give all wheels their first setpoint together, with the same
-               proportions as the commanded motion. */
-            for (int i = 0; i < 4; i++)
-            {
-                motor_current[i] =
-                    (int16_t)((int32_t)motor_target[i] * DRIVE_START_RPM / drive_rpm);
-            }
-            motor_update_ms = HAL_GetTick();
-        }
-
-        // 更新通信时间
-        motor_last_cmd_ms = HAL_GetTick();
-
-        chassis_running = 1;
-
-        AppSerial_Send(
-            &huart5,
-            (uint8_t *)"OK D\r\n",
-            6);
     }
 }
 

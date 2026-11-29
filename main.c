@@ -23,6 +23,7 @@
 /* USER CODE BEGIN Includes */
 #include "app_serial.h"
 #include "chassis.h"
+#include "servo_pwm.h"
 #include "trajectory.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -66,10 +67,6 @@ uint8_t gimbal_auto_mode = 0;
 // 舵机数量
 #define SERVO_COUNT 8
 
-/* Electrical command envelope for exploratory calibration, NOT a verified
- * mechanical range. Test from 1500us in small steps and stop on a hard stop. */
-#define SERVO_MIN_US         500U
-#define SERVO_MAX_US        2500U
 #define SERVO_STEP_US         10U
 #define SERVO_REPORT_WAIT_MS 300U
 #define SERVO_REPORT_BT        1U
@@ -87,9 +84,14 @@ uint8_t servo_selected = 0;
 // 是否启用舵机输出
 uint8_t servo_enabled[8] = {0};
 
+#define SERVO4_HOME_US 1300U
+static const uint16_t servo_restore_us[SERVO_COUNT] = {
+    1650, 1500, 530, SERVO4_HOME_US, 1070, 1800, 2100, 2100
+};
+
 // 各路舵机当前脉宽
 uint16_t servo_us[8] = {
-    1500, 1500, 1500, 1500,
+    1500, 1500, 1500, SERVO4_HOME_US,
     1500, 1500, 1500, 1500
 };
 
@@ -137,13 +139,6 @@ uint8_t pi_heartbeat_lost = 0;
 
 /* ===== Gimbal Servo 7 & 8 ===== */
 
-// The two gimbal servos share the general exploratory command envelope.
-#define GIMBAL7_MIN_US SERVO_MIN_US
-#define GIMBAL7_MAX_US SERVO_MAX_US
-
-#define GIMBAL8_MIN_US SERVO_MIN_US
-#define GIMBAL8_MAX_US SERVO_MAX_US
-
 // 云台目标脉宽
 uint16_t gimbal_target[2] = {1500, 1500};
 /* Both axes use the same fraction step/steps of a segment in pulse space. */
@@ -190,13 +185,29 @@ static void MX_TIM12_Init(void);
  * A whole diagnostic or acknowledgement is enqueued or rejected as one line. */
 #define BT_TX_CAPACITY 512U
 #define BT_RX_CAPACITY 64U
+#define MAZE_REPLY_DIGITS 27U
+#define BT_C_WAIT_MS    50U
 static uint8_t bt_tx[BT_TX_CAPACITY], bt_rx[BT_RX_CAPACITY], bt_rx_byte;
+/* Use wire arrival time even when the main loop has queued bytes to drain. */
+static uint32_t bt_rx_ms[BT_RX_CAPACITY];
+static uint8_t bt_c_pending, maze_collecting;
+static uint32_t bt_c_ms;
+/* Multi-byte phone commands use a..p for hex digits. On older releases every
+ * byte of these packets is a no-op, even if a connection breaks mid-frame. */
+static uint8_t bt_frame_type, bt_frame_remaining;
+static uint32_t bt_frame_payload, bt_frame_start_ms;
 static uint16_t bt_tx_head;
 static volatile uint16_t bt_tx_tail, bt_tx_active;
 static uint8_t bt_tx_overflow;
 static uint32_t bt_tx_dropped;
 static volatile uint32_t bt_rx_head, bt_rx_tail;
 static volatile uint8_t bt_rx_overflow;
+
+/* '|' is a priority operator release; only an explicit '%' can clear it. */
+#define SERVO_STOP_REARM_MS 1000U
+static uint8_t servo_stop_locked;
+static uint32_t servo_stop_since;
+static volatile uint8_t servo_stop_requested;
 
 static uint16_t Bt_Free(void)
 {
@@ -428,7 +439,9 @@ static uint8_t Gimbal_TryWritePair(GimbalOutput pair, uint8_t changed_axes, uint
      * on first enable. IRQs never manipulate timer or interpolation state. */
     uint32_t primask = __get_PRIMASK();
     __disable_irq();
-    if (automatic && (pi_stop_count != pi_stops_held || pi_rx_corrupt || bt_rx_overflow)) {
+    if ((pair.enabled && servo_stop_requested) ||
+        (automatic && (servo_stop_locked ||
+                       pi_stop_count != pi_stops_held || pi_rx_corrupt || bt_rx_overflow))) {
         __set_PRIMASK(primask);
         return 0;
     }
@@ -540,14 +553,23 @@ uint8_t Pi_IsHeartbeatFrame(const char *frame, uint8_t length)
 static void Bt_DiscardQueuedMotion(uint32_t end)
 {
     uint8_t selected = servo_selected;
+    maze_collecting = 0;
+    bt_c_pending = 0;
+    bt_frame_type = 0;
     for (uint32_t pos = bt_rx_tail; (int32_t)(end - pos) > 0; ++pos) {
         unsigned i = pos % BT_RX_CAPACITY;
         switch (bt_rx[i]) {
+        case '{': case '[': case '^': case '!': case '=': case ':':
         case 'M': /* A queued grant of automatic control also expires. */
         case 'F': case 'B': case 'L': case 'R': case 'Q': case 'E':
             bt_rx[i] = 0;
             break;
-        case 'C': case '+': case '-': case 'Z':
+        case 'C':
+            /* An unfinished C may acquire an A after this ownership boundary. */
+            if (selected >= 6U || pos + 1U == end || bt_rx[(pos + 1U) % BT_RX_CAPACITY] == 'A')
+                bt_rx[i] = 0;
+            break;
+        case '+': case '-': case 'Z':
             if (selected >= 6U) bt_rx[i] = 0;
             break;
         default:
@@ -607,8 +629,80 @@ void Pi_Hold(void)
     Pi_HoldThrough(pi_rx_head, bt_rx_head);
 }
 
+static void ServoStop_Report(void)
+{
+    const char *line = servo_stop_locked ? "GUARD,LOCKED\r\n" : "GUARD,NORMAL\r\n";
+    Bt_Send((const uint8_t *)line, (uint16_t)strlen(line));
+}
+
+/* All three timers below exclusively drive servos. Latch zero preloads
+ * together on each timer, including when the last target is still pending. */
+static void ServoStop_ClearOutputs(void)
+{
+    for (unsigned id = 0; id < SERVO_COUNT; ++id) {
+        servo_enabled[id] = 0;
+        servo_report_pending[id] = 0;
+        if (id < 6U) Servo_WriteManual(id);
+    }
+    Gimbal_TryWritePair(Gimbal_Commanded(), 3U, 0);
+    htim5.Instance->EGR = TIM_EGR_UG;
+    htim9.Instance->EGR = TIM_EGR_UG;
+    htim12.Instance->EGR = TIM_EGR_UG;
+}
+
+static void ServoStop_Update(void)
+{
+    if (!servo_stop_requested) return;
+    servo_stop_locked = 1;
+    servo_stop_requested = 0;
+    servo_stop_since = HAL_GetTick();
+    bt_c_pending = bt_frame_type = 0;
+    /* Discard the trajectory before the ordinary Pi link hold can restage
+     * an old TIM12 pair. Manual chassis control is independent of the arm. */
+    Trajectory_Reset(&trajectory);
+    if (gimbal_auto_mode) Pi_Hold();
+    ServoStop_ClearOutputs();
+    ServoStop_Report();
+}
+
+static void ServoStop_Rearm(uint32_t stamp)
+{
+    if (servo_stop_locked) {
+        uint32_t now = HAL_GetTick();
+        uint32_t since_stop = now - servo_stop_since;
+        if (gimbal_auto_mode || since_stop < SERVO_STOP_REARM_MS ||
+            now - stamp > since_stop - SERVO_STOP_REARM_MS) {
+            Bt_Send((const uint8_t *)"ERR GUARD ARM\r\n", 15);
+            return;
+        }
+        servo_stop_locked = 0;
+    }
+    ServoStop_Report();
+}
+
+/* The timer write and admission form one transaction with the stop ISR.
+ * This covers legacy C/+/- and the Android absolute pulse frame. */
+static uint8_t Servo_ApplyManualPulse(uint8_t id, uint16_t width)
+{
+    uint32_t primask = __get_PRIMASK();
+    __disable_irq();
+    uint8_t stopped = servo_stop_requested || servo_stop_locked;
+    uint8_t accepted = !stopped && pi_stop_count == pi_stops_held && !pi_rx_corrupt && !bt_rx_overflow;
+    if (accepted) {
+        servo_us[id] = width;
+        servo_enabled[id] = 1;
+        Servo_WriteManual(id);
+    }
+    __set_PRIMASK(primask);
+    if (accepted) Servo_QueueReport(id, SERVO_REPORT_BT);
+    else if (stopped) Bt_Send((const uint8_t *)"ERR GUARD LOCKED\r\n", 18);
+    return accepted;
+}
+
 uint8_t Pi_SetMode(uint8_t enabled)
 {
+    bt_c_pending = 0;
+    bt_frame_type = 0;
     ++pi_session;
     Gimbal_ClearTrajectory();
     Chassis_StopNow();
@@ -837,6 +931,27 @@ void Gimbal_ProcessCommand(void)
                     echo[index + 1U] = 0;
                     Pi_Queue(echo, !stale);
                 }
+                else if (strncmp(frame, "MR,", 3) == 0) {
+                    if (index == 3U + MAZE_REPLY_DIGITS &&
+                        strspn(frame + 3, "0123456789ABCDEF") == MAZE_REPLY_DIGITS) {
+                        frame[index++] = '\r';
+                        frame[index++] = '\n';
+                        (void)Bt_TrySend((const uint8_t *)frame, index);
+                    }
+                }
+                else if (strncmp(frame, "MX,", 3) == 0 || strncmp(frame, "MJ,", 3) == 0) {
+                    /* One requested chunk in flight. Reserve TX room for control replies.
+                     * Android verifies the sequence and CRC and can request that same chunk again. */
+                    uint8_t photo = frame[1] == 'J';
+                    if ((photo ? (index >= 19U && index <= 83U) : index == 32U) &&
+                        strspn(frame + 3, photo ? "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/="
+                                                : "0123456789ABCDEF") == (size_t)(index - 3U) &&
+                        Bt_Free() >= index + 98U) {
+                        frame[index++] = '\r';
+                        frame[index++] = '\n';
+                        (void)Bt_TrySend((uint8_t *)frame, index);
+                    }
+                }
                 else if (strncmp(frame, "ST,", 3) == 0) { StartCheck_Reply(frame); }
                 else if (strcmp(frame, "VERSION") == 0)
                 {
@@ -849,8 +964,12 @@ void Gimbal_ProcessCommand(void)
                     (void)0;
                 }
                 else if (strcmp(frame, "MODE,MAZE") == 0) {
-                    Bt_DiscardQueuedMotion(bt_rx_head);
-                    Pi_SetMode(1);
+                    if (servo_stop_locked || servo_stop_requested) {
+                        Pi_Queue("ERR SERVO GUARD\n", 0);
+                    } else {
+                        Bt_DiscardQueuedMotion(bt_rx_head);
+                        Pi_SetMode(1);
+                    }
                 }
                 else if (strcmp(frame, "MODE,MANUAL") == 0) {
                     Bt_DiscardQueuedMotion(bt_rx_head);
@@ -870,7 +989,9 @@ void Gimbal_ProcessCommand(void)
                 }
                 else if (strcmp(frame, "LIMITS") == 0)
                 {
-                    const char *reply = "LIMITS,500,2500,500,2500,1000,3000\n";
+                    char reply[64];
+                    snprintf(reply, sizeof(reply), "LIMITS,0,%d,0,%d,1000,3000\n",
+                             SERVO_PWM_FRAME_US, SERVO_PWM_FRAME_US);
                     Pi_Queue(reply, 0);
                 }
                 else if (Trajectory_IsCommand(frame)) {
@@ -901,10 +1022,7 @@ void Gimbal_ProcessCommand(void)
                     long p7, p8;
                     if (Pi_ParseTarget(frame, &p7, &p8))
                     {
-                        if (p7 >= (long)GIMBAL7_MIN_US &&
-                            p7 <= (long)GIMBAL7_MAX_US &&
-                            p8 >= (long)GIMBAL8_MIN_US &&
-                            p8 <= (long)GIMBAL8_MAX_US)
+                        if (ServoPulse_FitsFrame(p7) && ServoPulse_FitsFrame(p8))
                         {
                             Pi_Queue(Gimbal_AcceptTarget((uint16_t)p7, (uint16_t)p8) ?
                                      "OK G\n" : "ERR NOT_READY\n", 0);
@@ -929,7 +1047,8 @@ void Gimbal_ProcessCommand(void)
         else if (ch != '\r' && !discard)
         {
             if (ch >= 32U && ch <= 126U && index < sizeof(frame) - 1 &&
-                (index < 31U || strncmp(frame, "SEG,", 4) == 0))
+                (index < 31U || strncmp(frame, "SEG,", 4) == 0 ||
+                 strncmp(frame, "MJ,", 3) == 0 || strncmp(frame, "MX,", 3) == 0))
             {
                 if (index == 0) frame_session = pi_session;
                 frame[index++] = (char)ch;
@@ -946,7 +1065,17 @@ static void Match_HandleBluetooth(uint8_t command)
 {
     if (StartCheck_BtByte(command)) return;
     switch (command) {
+    case '@':
+        Bt_Send((const uint8_t *)"ARM_PRESETS,1\r\n", sizeof("ARM_PRESETS,1\r\n") - 1U);
+        return;
+    case '&':
+        ServoStop_Report();
+        return;
     case 'M':
+        if (servo_stop_locked || servo_stop_requested) {
+            Bt_Send((const uint8_t *)"ERR SERVO GUARD\r\n", 17);
+            return;
+        }
         Pi_CancelReceivedMotion(pi_rx_head);
         if (!Pi_SetMode(1)) return;
         Bt_Send((const uint8_t *)"MAZE ON\r\n", 9);
@@ -983,29 +1112,175 @@ static void Match_HandleBluetooth(uint8_t command)
         return;
     }
     if (command == 'C') {
-        servo_us[id] = 1500;
-        servo_enabled[id] = 1;
+        if (Servo_ApplyManualPulse(id, servo_restore_us[id]))
+            Bt_Send((const uint8_t *)"SERVO ON\r\n", 10);
     } else {
         if (!servo_enabled[id]) return;
         int next = servo_us[id] + (command == '+' ? (int)SERVO_STEP_US : -(int)SERVO_STEP_US);
-        if (next < (int)SERVO_MIN_US) next = SERVO_MIN_US;
-        if (next > (int)SERVO_MAX_US) next = SERVO_MAX_US;
+        if (next < 0) next = 0;
+        if (next > SERVO_PWM_FRAME_US) next = SERVO_PWM_FRAME_US;
         if (servo_us[id] == next) return;
-        servo_us[id] = (uint16_t)next;
+        Servo_ApplyManualPulse(id, (uint16_t)next);
     }
-    Servo_WriteManual(id);
-    Servo_QueueReport(id, SERVO_REPORT_BT);
-    if (command == 'C') Bt_Send((const uint8_t *)"SERVO ON\r\n", 10);
+}
+
+typedef enum { PRESET_ORE, PRESET_GAME_TOOL, PRESET_HOME_ALL } ServoPreset;
+
+static void Servo_ApplyPreset(ServoPreset preset)
+{
+    uint8_t all = preset == PRESET_HOME_ALL;
+    /* Zero-based indices: pose commands own only physical joints 2 through 5. */
+    unsigned first = all ? 0U : 1U;
+    unsigned end = all ? SERVO_COUNT : 5U;
+    uint16_t widths[SERVO_COUNT];
+    memcpy(widths, servo_restore_us, sizeof(widths));
+    if (preset == PRESET_ORE) widths[3] = 920U;
+    if (preset == PRESET_GAME_TOOL) {
+        widths[1] = 1390U;
+        widths[2] = 650U;
+        widths[3] = 990U;
+    }
+    if (servo_stop_locked || servo_stop_requested) {
+        Bt_Send((const uint8_t *)"ERR SERVO GUARD\r\n", 17);
+        return;
+    }
+    if (all && gimbal_auto_mode) {
+        Bt_Send((const uint8_t *)"ERR MANUAL ONLY\r\n", 17);
+        return;
+    }
+    /* Check for an intervening STOP before touching any channel. Commit the
+     * two TIM12 preloads together even when a timer overflow is imminent. */
+    uint32_t primask = __get_PRIMASK();
+    __disable_irq();
+    if (servo_stop_requested || pi_stop_count != pi_stops_held || pi_rx_corrupt || bt_rx_overflow) {
+        __set_PRIMASK(primask);
+        return;
+    }
+    for (unsigned id = first; id < end; ++id) {
+        servo_us[id] = widths[id];
+        servo_enabled[id] = 1;
+        if (id < 6) Servo_WriteManual(id);
+    }
+    if (all) Gimbal_TryWritePair(Gimbal_Commanded(), 3U, 0);
+    __set_PRIMASK(primask);
+    for (unsigned id = first; id < end; ++id)
+        Servo_QueueReport(id, SERVO_REPORT_BT);
+    const char *ack = all ? "SERVO ALL ON\r\n" :
+                      preset == PRESET_ORE ? "ARM,ORE\r\n" : "ARM,TOOL\r\n";
+    Bt_Send((const uint8_t *)ack, (uint16_t)strlen(ack));
+}
+
+static void Servo_SetAbsolute(uint8_t id, uint16_t width)
+{
+    if (id >= SERVO_COUNT || !ServoPulse_FitsFrame(width)) {
+        Bt_Send((const uint8_t *)"ERR SERVO RANGE\r\n", 17);
+        return;
+    }
+    if (id >= 6 && gimbal_auto_mode) {
+        Bt_Send((const uint8_t *)"ERR MANUAL ONLY\r\n", 17);
+        return;
+    }
+    Servo_ApplyManualPulse(id, width);
+}
+
+/* The phone shares UART5 with manual controls. Payload bytes a..p have no
+ * actuator meaning on older firmware. Only a complete envelope is forwarded. */
+#define MAZE_REQUEST_DIGITS 23U
+static char maze_request[3U + MAZE_REQUEST_DIGITS + 2U] = "MQ,";
+static uint8_t maze_length;
+static uint32_t maze_started;
+
+static uint8_t Maze_BluetoothByte(uint8_t ch, uint32_t stamp)
+{
+    if (ch == '[' || ch == ']') {
+        bt_frame_type = 0;
+        (void)StartCheck_BtByte(ch);
+        maze_collecting = ch == '[';
+        maze_length = 0;
+        maze_started = stamp;
+        if (ch == ']') {
+            static const char caps[] = "PHOTO,1\r\nMAZELINK,1\r\n";
+            Bt_Send((const uint8_t *)caps, sizeof(caps)-1U);
+        }
+        return 1;
+    }
+    if (!maze_collecting) return 0;
+    if (stamp - maze_started <= 350U) {
+        if (ch >= 'a' && ch <= 'p' && maze_length < MAZE_REQUEST_DIGITS) {
+            maze_request[3U + maze_length++] = "0123456789ABCDEF"[ch - 'a'];
+            return 1;
+        }
+        if (ch == '.' && maze_length == MAZE_REQUEST_DIGITS &&
+            HAL_GetTick() - maze_started <= 350U && Pi_TxFree() > 1U) {
+            maze_request[3U + maze_length] = '\n';
+            (void)Pi_Queue(maze_request, 0);
+        }
+    }
+    maze_collecting = 0;
+    return 0; /* In particular, an interrupting manual STOP still takes effect. */
+}
+
+static uint8_t Match_PhoneByte(uint8_t command, uint32_t stamp)
+{
+    unsigned digits;
+    switch (command) {
+    case '{': digits = 1; break;
+    case '^': digits = 6; break;
+    case '!': digits = 4; break;
+    case '=': digits = 5; break;
+    case ':': digits = 2; break;
+    default: digits = 0; break;
+    }
+    if (digits) {
+        (void)StartCheck_BtByte(command);
+        bt_frame_type = command;
+        bt_frame_start_ms = stamp;
+        bt_frame_remaining = digits;
+        bt_frame_payload = 0;
+        return 1;
+    }
+    if (!bt_frame_type) return 0;
+    uint8_t type = bt_frame_type;
+    if (stamp - bt_frame_start_ms <= 150U) {
+        if (command >= 'a' && command <= 'p' && bt_frame_remaining) {
+            bt_frame_payload = (bt_frame_payload << 4) | (uint32_t)(command - 'a');
+            --bt_frame_remaining;
+            return 1;
+        }
+        if (command == '.' && bt_frame_remaining == 0) {
+            bt_frame_type = 0;
+            if (HAL_GetTick() - bt_frame_start_ms > 150U) return 1;
+            if (type == '{') {
+                if (bt_frame_payload <= 1U) Servo_ApplyPreset((ServoPreset)bt_frame_payload);
+            } else if (type == '^') {
+                Chassis_DriveBody((int)(bt_frame_payload >> 16) - 100,
+                                  (int)((bt_frame_payload >> 8) & 255U) - 100,
+                                  (int)(bt_frame_payload & 255U) - 100, gimbal_auto_mode);
+            } else if (type == '=') {
+                Servo_SetAbsolute((uint8_t)(bt_frame_payload >> 16), (uint16_t)bt_frame_payload);
+            } else if (type == '!') {
+                Chassis_DriveVector((int)(bt_frame_payload >> 8) - 100,
+                                    (int)(bt_frame_payload & 255U) - 100, gimbal_auto_mode);
+            } else {
+                Chassis_SetGear((uint16_t)bt_frame_payload, gimbal_auto_mode);
+            }
+            return 1;
+        }
+    }
+    bt_frame_type = 0;
+    return 0; /* STOP and the other single-byte commands still take effect. */
 }
 
 static void Match_ProcessBluetooth(void)
 {
+    ServoStop_Update();
     uint8_t command = 0;
+    uint8_t received = 0;
+    uint32_t stamp = 0;
     __disable_irq();
     uint8_t overflow = bt_rx_overflow;
-    if (!overflow && bt_rx_tail != bt_rx_head &&
-        (pi_stop_count != pi_stops_held || pi_rx_corrupt)) {
-        uint8_t next = bt_rx[bt_rx_tail % BT_RX_CAPACITY];
+    if (!overflow && (pi_stop_count != pi_stops_held || pi_rx_corrupt)) {
+        uint8_t next = bt_rx_tail != bt_rx_head ? bt_rx[bt_rx_tail % BT_RX_CAPACITY] : 0;
         if (next != 'N' && next != 'S') {
             __enable_irq();
             return;  /* Let the Pi stop take effect before another action. */
@@ -1015,14 +1290,45 @@ static void Match_ProcessBluetooth(void)
         bt_rx_tail = bt_rx_head;
         bt_rx_overflow = 0;
     } else if (bt_rx_tail != bt_rx_head) {
-        command = bt_rx[bt_rx_tail % BT_RX_CAPACITY];
+        unsigned i = bt_rx_tail % BT_RX_CAPACITY;
+        command = bt_rx[i];
+        stamp = bt_rx_ms[i];
+        received = 1;
         ++bt_rx_tail;
     }
     __enable_irq();
     if (overflow) {
+        maze_collecting = 0;
+        bt_c_pending = 0;
+        bt_frame_type = 0;
         if (gimbal_auto_mode) Pi_Hold();
         else Chassis_StopNow();
         Bt_Send((const uint8_t *)"ERR BT RX\r\n", 11);
+        return;
+    }
+    if (bt_c_pending) {
+        uint32_t age = (received ? stamp : HAL_GetTick()) - bt_c_ms;
+        if (!received && age < BT_C_WAIT_MS) return;
+        bt_c_pending = 0;
+        if (command == 'A' && age < BT_C_WAIT_MS) {
+            Servo_ApplyPreset(PRESET_HOME_ALL);
+            return;
+        }
+        if (command != 'M' && command != 'N' && command != 'S' && command != '%')
+            Match_HandleBluetooth('C');
+    }
+    if (received && Maze_BluetoothByte(command, stamp)) return;
+    if (received && Match_PhoneByte(command, stamp)) return;
+    if (command == '%') {
+        (void)StartCheck_BtByte(command);
+        ServoStop_Rearm(stamp);
+        return;
+    }
+    if (command == 'C') {
+        /* Break an incomplete start-check nonce even if CA consumes this C. */
+        (void)StartCheck_BtByte(command);
+        bt_c_pending = 1;
+        bt_c_ms = stamp;
     } else if (command) {
         Match_HandleBluetooth(command);
     }
@@ -1123,6 +1429,7 @@ if (HAL_UART_Receive_IT(
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
+    ServoStop_Update();
     Chassis_CheckCommandTimeout();
     Pi_HeartbeatUpdate();
     Gimbal_ProcessCommand();
@@ -1398,7 +1705,7 @@ static void MX_TIM5_Init(void)
   htim5.Instance = TIM5;
   htim5.Init.Prescaler = 15;
   htim5.Init.CounterMode = TIM_COUNTERMODE_UP;
-  htim5.Init.Period = 19999;
+  htim5.Init.Period = SERVO_PWM_FRAME_US - 1;
   htim5.Init.ClockDivision = TIM_CLOCKDIVISION_DIV1;
   htim5.Init.AutoReloadPreload = TIM_AUTORELOAD_PRELOAD_DISABLE;
   if (HAL_TIM_Base_Init(&htim5) != HAL_OK)
@@ -1555,7 +1862,7 @@ static void MX_TIM9_Init(void)
   htim9.Instance = TIM9;
   htim9.Init.Prescaler = 15;
   htim9.Init.CounterMode = TIM_COUNTERMODE_UP;
-  htim9.Init.Period = 19999;
+  htim9.Init.Period = SERVO_PWM_FRAME_US - 1;
   htim9.Init.ClockDivision = TIM_CLOCKDIVISION_DIV1;
   htim9.Init.AutoReloadPreload = TIM_AUTORELOAD_PRELOAD_DISABLE;
   if (HAL_TIM_PWM_Init(&htim9) != HAL_OK)
@@ -1601,7 +1908,7 @@ static void MX_TIM12_Init(void)
   htim12.Instance = TIM12;
   htim12.Init.Prescaler = 15;
   htim12.Init.CounterMode = TIM_COUNTERMODE_UP;
-  htim12.Init.Period = 19999;
+  htim12.Init.Period = SERVO_PWM_FRAME_US - 1;
   htim12.Init.ClockDivision = TIM_CLOCKDIVISION_DIV1;
   htim12.Init.AutoReloadPreload = TIM_AUTORELOAD_PRELOAD_DISABLE;
   if (HAL_TIM_PWM_Init(&htim12) != HAL_OK)
@@ -1799,10 +2106,16 @@ void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart)
 void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
 {
     if (huart->Instance == UART5) {
-        if (huart->ErrorCode || bt_rx_head - bt_rx_tail >= BT_RX_CAPACITY - 1U)
+        /* Reserve '|' even when the normal input ring is full. No PWM or
+         * reply work in the ISR; the foreground consumes this latch first. */
+        if (!huart->ErrorCode && bt_rx_byte == '|')
+            servo_stop_requested = 1;
+        else if (huart->ErrorCode || bt_rx_head - bt_rx_tail >= BT_RX_CAPACITY - 1U)
             bt_rx_overflow = 1;
         else {
-            bt_rx[bt_rx_head % BT_RX_CAPACITY] = bt_rx_byte;
+            unsigned i = bt_rx_head % BT_RX_CAPACITY;
+            bt_rx[i] = bt_rx_byte;
+            bt_rx_ms[i] = HAL_GetTick();
             ++bt_rx_head;
         }
         HAL_UART_Receive_IT(&huart5, &bt_rx_byte, 1);

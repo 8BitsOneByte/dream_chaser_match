@@ -1,0 +1,7 @@
+ExitOnError 1
+r
+h
+loadfile dream_chaser_f407ve_arm_84a2ec25.hex
+r
+g
+exit

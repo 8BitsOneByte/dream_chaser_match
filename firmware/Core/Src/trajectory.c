@@ -1,10 +1,9 @@
 #include "trajectory.h"
+#include "servo_pwm.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-#define TRAJ_MIN_US 500
-#define TRAJ_MAX_US 2500
 #define TRAJ_MAX_OFFSET_US 32
 #define TRAJ_BASE_STEP_US 8
 #define TRAJ_OFFSET_STEP_US 2
@@ -63,11 +62,11 @@ static const char *enqueue(Trajectory *s, const char *fields, const uint16_t hel
                                  .entry=entry, .exit=exit_speed, .last=last};
     for (int axis = 0; axis < 2; ++axis) {
         segment.point[0][axis] = s->last_id ? s->last_end[axis] : held[axis];
-        if (segment.point[0][axis] < TRAJ_MIN_US || segment.point[0][axis] > TRAJ_MAX_US)
+        if (!ServoPulse_FitsFrame(segment.point[0][axis]))
             return "ERR RANGE\n";
         for (int j = 1; j <= 3; ++j) {
             int value = f[2 + (j-1)*2 + axis];
-            if (value < TRAJ_MIN_US || value > TRAJ_MAX_US) return "ERR RANGE\n";
+            if (!ServoPulse_FitsFrame(value)) return "ERR RANGE\n";
             /* Convex bound on the cubic derivative, including the peak
              * trapezoid speed. Keep two us/tick available for visual offsets. */
             if (6000 * abs(value-segment.point[j-1][axis]) > TRAJ_BASE_STEP_US * area)
@@ -162,7 +161,7 @@ TrajectoryTick Trajectory_Advance(Trajectory *s, uint16_t pulse[2],
         float point = v*v*v*segment->point[0][axis] + 3.f*v*v*u*segment->point[1][axis] +
                       3.f*v*u*u*segment->point[2][axis] + u*u*u*segment->point[3][axis];
         int out = (int)(point+.5f) + s->offset[axis];
-        bool outside = out < TRAJ_MIN_US || out > TRAJ_MAX_US;
+        bool outside = !ServoPulse_FitsFrame(out);
         if (outside || abs(out - (int)pulse[axis]) > TRAJ_BASE_STEP_US + TRAJ_OFFSET_STEP_US) {
             /* Never flatten a trajectory at a limit without telling its owner,
              * and never partially commit the other axis on a rejected pair. */

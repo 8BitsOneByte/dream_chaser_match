@@ -2,20 +2,20 @@
 #define ARM_SERVO_H
 
 #include "stm32f4xx_hal.h"
+#include "servo_pwm.h"
 
 /*
  * Joint assignment (1-based):
  *   1: arm joint 1 (TIM5_CH1, PA0)
  *   2: arm joint 2 (TIM5_CH2, PA1)
  *   3: arm joint 3 (TIM5_CH3, PA2)
- *   4: gripper rotation (TIM5_CH4, PA3)
- *   5: gripper opening (TIM9_CH1, PE5)
+ *   4: pitch of the front assembly (TIM5_CH4, PA3)
+ *   5: gripper roll (TIM9_CH1, PE5)
+ *   6: gripper open/close (TIM9_CH2, PE6)
  *
- * These limits are conservative *test* limits, NOT proven safe angles.
- * Test with linkages unloaded, then calibrate per joint before widening.
  */
-#define ARM_SERVO_MIN_US         1400U
-#define ARM_SERVO_MAX_US         1600U
+#define ARM_SERVO_MIN_US            0U
+#define ARM_SERVO_MAX_US         SERVO_PWM_FRAME_US
 #define ARM_SERVO_START_US       1500U
 #define ARM_SERVO_STEP_US          10U
 #define ARM_SERVO_UPDATE_MS       20U

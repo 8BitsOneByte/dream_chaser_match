@@ -20,8 +20,6 @@ extern TIM_HandleTypeDef htim1, htim2, htim3, htim4;
 #define PI_RPM_FILTER_ALPHA     0.65f
 #define PI_RPM_DEADBAND         1.0f
 
-#define PI_NO_PULSE_TIMEOUT_MS 400U
-
 /* Feedforward PWM at 100 RPM */
 static const float motor_ff_pwm_100rpm[4] = {
     60.0f, 60.0f, 60.0f, 60.0f
@@ -52,8 +50,6 @@ static int32_t encoder_total[4] = {0};
 static uint16_t encoder_rpm[4] = {0};
 static float encoder_rpm_filtered[4] = {0};
 
-static uint32_t encoder_no_pulse_ms[4] = {0};
-
 /* PI controller */
 static float motor_pi_integral[4] = {0};
 
@@ -75,7 +71,6 @@ void SpeedControl_GetTiming(uint32_t *last_ms, uint32_t *max_ms, uint32_t *late)
 }
 
 static bool motor_pi_enabled = true;
-static bool motor_encoder_fault = false;
 
 void SpeedControl_Init(void)
 {
@@ -113,7 +108,6 @@ void SpeedControl_Stop(void)
         motor_pi_integral[i] = 0.0f;
         motor_target_rpm[i] = 0;
         motor_pi_pwm[i] = 0;
-        encoder_no_pulse_ms[i] = 0;
         motor_last_direction[i] = 0;
     }
 }
@@ -121,11 +115,6 @@ void SpeedControl_Stop(void)
 bool SpeedControl_IsClosedLoop(void)
 {
     return motor_pi_enabled;
-}
-
-bool SpeedControl_HasFault(void)
-{
-    return motor_encoder_fault;
 }
 
 bool SpeedControl_HasCalibration(void)
@@ -144,10 +133,9 @@ void SpeedControl_SetClosedLoop(bool enabled)
 {
     SpeedControl_Stop();
     motor_pi_enabled = enabled;
-    motor_encoder_fault = false;
 }
 
-bool SpeedControl_Update(const int16_t requested_rpm[4],
+void SpeedControl_Update(const int16_t requested_rpm[4],
                          void (*set_power)(uint8_t, int16_t))
 {
     uint32_t now = HAL_GetTick();
@@ -155,7 +143,7 @@ bool SpeedControl_Update(const int16_t requested_rpm[4],
 
     if (elapsed < ENCODER_SAMPLE_MS)
     {
-        return false;
+        return;
     }
 
     encoder_update_ms = now;
@@ -172,8 +160,6 @@ bool SpeedControl_Update(const int16_t requested_rpm[4],
 
     float dt = (float)elapsed / 1000.0f;
 
-    uint32_t magnitude[4] = {0};
-
     /* 1. Read four encoders and calculate RPM */
     for (int i = 0; i < 4; i++)
     {
@@ -189,7 +175,7 @@ bool SpeedControl_Update(const int16_t requested_rpm[4],
         encoder_delta[i] = delta;
         encoder_total[i] += delta;
 
-        magnitude[i] = (delta < 0)
+        uint32_t magnitude = (delta < 0)
             ? (uint32_t)(-(int32_t)delta)
             : (uint32_t)delta;
 
@@ -202,7 +188,7 @@ bool SpeedControl_Update(const int16_t requested_rpm[4],
         }
 
         float raw_rpm =
-            ((float)magnitude[i] * 60.0f) /
+            ((float)magnitude * 60.0f) /
             ((float)motor_encoder_cpr[i] * dt);
 
         /* First-order low-pass filter */
@@ -215,9 +201,9 @@ bool SpeedControl_Update(const int16_t requested_rpm[4],
     }
 
     /* 2. Open-loop mode: only measure encoder speed */
-    if (!motor_pi_enabled || motor_encoder_fault)
+    if (!motor_pi_enabled)
     {
-        return false;
+        return;
     }
 
     /* 3. Four independent PI controllers */
@@ -231,7 +217,6 @@ bool SpeedControl_Update(const int16_t requested_rpm[4],
             motor_target_rpm[i] = 0;
             motor_pi_pwm[i] = 0;
 
-            encoder_no_pulse_ms[i] = 0;
             motor_last_direction[i] = 0;
 
             set_power((uint8_t)i, 0);
@@ -263,28 +248,10 @@ bool SpeedControl_Update(const int16_t requested_rpm[4],
 
         if (target_rpm < 5.0f)
         {
-            encoder_no_pulse_ms[i] = 0;
             motor_pi_integral[i] = 0;
             motor_pi_pwm[i] = 0;
             set_power((uint8_t)i, 0);
             continue;
-        }
-
-        /* 4. Encoder failure protection */
-        if (target_rpm >= 40.0f && magnitude[i] == 0)
-        {
-            encoder_no_pulse_ms[i] += elapsed;
-        }
-        else
-        {
-            encoder_no_pulse_ms[i] = 0;
-        }
-
-        if (encoder_no_pulse_ms[i] >=
-            PI_NO_PULSE_TIMEOUT_MS)
-        {
-            motor_encoder_fault = true;
-            return true;
         }
 
         /* 5. Calculate PI error */
@@ -301,6 +268,11 @@ bool SpeedControl_Update(const int16_t requested_rpm[4],
         float feedforward =
             motor_ff_pwm_100rpm[i] *
             target_rpm / FEEDFORWARD_REFERENCE_RPM;
+
+        /* The 100 RPM feedforward measurement cannot justify a prediction
+         * above the actuator ceiling. Keep negative PI corrections effective
+         * if the wheel runs faster than a high requested setpoint. */
+        if (feedforward > PI_PWM_SAFE_MAX) feedforward = PI_PWM_SAFE_MAX;
 
         /* 7. Candidate integral */
         float candidate_integral =
@@ -355,7 +327,6 @@ bool SpeedControl_Update(const int16_t requested_rpm[4],
             (uint8_t)i,
             (int16_t)(direction * pwm));
     }
-    return false;
 }
 
 int SpeedControl_FormatStatus(char *response, size_t capacity)
